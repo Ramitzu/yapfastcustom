@@ -1,6 +1,7 @@
 """Local update transaction checks; never touches the installed app or account."""
 from contextlib import closing
 from pathlib import Path
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -63,6 +64,17 @@ class LocalUpdateTests(unittest.TestCase):
         self.assertFalse((self.app / 'added.txt').exists())
         self.assertEqual((self.data / 'layout.json').read_text(), '{"binding":"keep"}')
         self.start.assert_called_once()
+
+    def test_update_backs_up_installed_files_dated_before_1980(self):
+        notice = self.app / 'license.txt'
+        notice.write_bytes(b'original license notice')
+        os.utime(notice, (0, 0))
+        saved = updater.install(self.payload, self.app, self.data, self.root / 'backups')
+        with zipfile.ZipFile(saved) as archive:
+            self.assertEqual(archive.read('app/license.txt'), b'original license notice')
+            self.assertIsNone(archive.testzip())
+        self.assertEqual((self.app / 'yapfast.exe').read_bytes(), b'new app')
+        self.assertEqual(notice.read_bytes(), b'original license notice')
 
     def test_failed_start_restores_old_app_before_retrying_start(self):
         def fail_after_changing_state(executable):

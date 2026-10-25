@@ -30,7 +30,8 @@ def checked_files(directory):
 
 def backup(installation, data, destination):
     expected = {}
-    with zipfile.ZipFile(destination, 'x', zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+    with zipfile.ZipFile(destination, 'x', zipfile.ZIP_DEFLATED, compresslevel=1,
+                         strict_timestamps=False) as archive:
         for label, directory in [('app', installation), ('data', data)]:
             for path in checked_files(directory):
                 name = label + '/' + path.relative_to(directory).as_posix()
