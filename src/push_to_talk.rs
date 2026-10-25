@@ -4,9 +4,11 @@
 //! window has the focus, and settings say so. Each tells
 //! [`yapfast_core::push_to_talk::hold`] when the key goes down or comes up.
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU32, Ordering},
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
+
+mod matcher;
 
 use serde::{Deserialize, Serialize};
 use slint::winit_030::winit::{
@@ -28,6 +30,130 @@ pub struct Keybind {
     /// GlobalShortcuts portal takes as the shortcut it would like.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
+    /// The other physical keys in a combination. Empty for older settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<u32>,
+}
+
+/// A custom shortcut. Zero is reserved for Voice & video's push-to-talk key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub id: u64,
+    pub action: usize,
+    pub key: Option<Keybind>,
+}
+
+pub const ACTIONS: [&str; 6] = [
+    "Push to talk",
+    "Push to mute",
+    "Toggle mute",
+    "Toggle deafen",
+    "Toggle voice activity",
+    "Disconnect",
+];
+const MOUSE: u32 = 0x100000;
+
+impl Keybind {
+    pub fn mouse(button: slint::winit_030::winit::event::MouseButton) -> Option<Self> {
+        use slint::winit_030::winit::event::MouseButton;
+        let number = match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 3,
+            MouseButton::Back => 4,
+            MouseButton::Forward => 5,
+            _ => return None,
+        };
+        Some(Self {
+            scancode: MOUSE + number,
+            name: format!("Mouse {number}"),
+            trigger: None,
+            with: Vec::new(),
+        })
+    }
+
+    pub fn combination(keys: &[Self]) -> Option<Self> {
+        let mut key = keys.last()?.clone();
+        key.with = keys[..keys.len() - 1]
+            .iter()
+            .map(|key| key.scancode)
+            .collect();
+        key.name = keys
+            .iter()
+            .map(|key| key.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" + ");
+        if keys.len() > 1 {
+            key.trigger = keys
+                .iter()
+                .map(|key| match key.trigger.as_deref()? {
+                    "Control_L" | "Control_R" => Some("CTRL"),
+                    "Shift_L" | "Shift_R" => Some("SHIFT"),
+                    "Alt_L" | "Alt_R" => Some("ALT"),
+                    "Super_L" | "Super_R" => Some("LOGO"),
+                    other => Some(other),
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| parts.join("+"));
+        }
+        Some(key)
+    }
+
+    pub(crate) fn codes(&self) -> Vec<u32> {
+        let mut keys = self.with.clone();
+        keys.push(self.scancode);
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+}
+
+struct Engine {
+    matcher: matcher::Matcher,
+    action: Arc<dyn Fn(usize) + Send + Sync>,
+}
+static ENGINE: LazyLock<Mutex<Option<Engine>>> = LazyLock::new(|| Mutex::new(None));
+static FOCUSED: AtomicBool = AtomicBool::new(false);
+
+fn emit(action: &Arc<dyn Fn(usize) + Send + Sync>, id: usize, down: bool) {
+    match id {
+        0 => yapfast_core::push_to_talk::hold(down),
+        1 => yapfast_core::push_to_talk::suppress(down),
+        _ if down => action(id),
+        _ => {}
+    }
+}
+fn input(key: u32, down: bool) {
+    if let Some(engine) = ENGINE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        let action = &engine.action;
+        engine
+            .matcher
+            .key(key, down, |id, down| emit(action, id, down));
+    }
+}
+#[cfg(target_os = "linux")]
+fn shortcut(id: u64, down: bool) {
+    if let Some(engine) = ENGINE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        let action = &engine.action;
+        engine
+            .matcher
+            .shortcut(id, down, |id, down| emit(action, id, down));
+    }
+}
+fn release() {
+    if let Some(engine) = ENGINE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        let action = &engine.action;
+        engine.matcher.release(|id, down| emit(action, id, down));
+    }
+}
+
+#[cfg(test)]
+fn testing_key(scancode: u32) {
+    release();
+    *ENGINE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Engine {
+        matcher: matcher::Matcher::new(vec![matcher::Binding::new(0, 0, vec![scancode])]),
+        action: Arc::new(|_| {}),
+    });
 }
 
 impl Keybind {
@@ -38,6 +164,7 @@ impl Keybind {
             scancode,
             name: name(event),
             trigger: trigger(event),
+            with: Vec::new(),
         })
     }
 }
@@ -158,46 +285,44 @@ impl Reach {
     pub fn note(&self) -> String {
         match self {
             Reach::Asking => "Asking your desktop to let Yapfast use the key in every app...".into(),
-            Reach::Everywhere(None) => "Hold the key in any app to talk.".into(),
+            Reach::Everywhere(None) => "Keybinds work in any app, including while Yapfast is in the tray.".into(),
             Reach::Everywhere(Some(shortcut)) if shortcut.is_empty() => {
                 "Your desktop hasn't allowed this shortcut yet. Approve it in your system's global shortcuts settings.".into()
             }
             Reach::Everywhere(Some(shortcut)) => format!(
-                "Your desktop gave push to talk the shortcut {shortcut}. Hold it in any app to talk; change it in your system's global shortcuts settings."
+                "Your desktop assigned: {shortcut}. Change these in your system's global shortcuts settings."
             ),
             Reach::Focused(why) => format!(
-                "{why}, so push to talk works only while Yapfast's window is in front."
+                "{why}, so keybinds work only while Yapfast's window is in front."
             ),
         }
     }
 }
 
-/// The key's scan code while the window's own key events stand in for a
-/// global key; [`NONE`] otherwise.
-static FOCUSED_KEY: AtomicU32 = AtomicU32::new(NONE);
-const NONE: u32 = u32::MAX;
-
-/// Holds the key from the window's own events while no global key works.
-/// Losing the focus lets it go, as the key's release won't come.
+/// Window events are used only when the desktop has no global listener.
 pub fn window_event(event: &WindowEvent) {
-    let key = FOCUSED_KEY.load(Ordering::Relaxed);
-    if key == NONE {
+    if !FOCUSED.load(Ordering::Relaxed) {
         return;
     }
     match event {
-        WindowEvent::KeyboardInput { event, .. }
-            if !event.repeat && event.physical_key.to_scancode() == Some(key) =>
-        {
-            yapfast_core::push_to_talk::hold(event.state == ElementState::Pressed);
+        WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
+            if let Some(key) = event.physical_key.to_scancode() {
+                input(key, event.state == ElementState::Pressed);
+            }
         }
-        WindowEvent::Focused(false) => yapfast_core::push_to_talk::hold(false),
+        WindowEvent::MouseInput { state, button, .. } => {
+            if let Some(key) = Keybind::mouse(*button) {
+                input(key.scancode, *state == ElementState::Pressed);
+            }
+        }
+        WindowEvent::Focused(false) => release(),
         _ => {}
     }
 }
 
-/// Watches the key in every app it can, until dropped.
+/// One listener for all enabled shortcuts, independent of the window.
 pub struct Watcher {
-    key: Keybind,
+    bindings: Vec<Binding>,
     reach: Arc<Mutex<Reach>>,
     #[cfg(target_os = "linux")]
     _global: Option<linux::Global>,
@@ -206,30 +331,40 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Starts watching `key`; `told` hears where it works whenever that
-    /// changes, from any thread.
     pub fn start(
-        key: Keybind,
+        bindings: Vec<Binding>,
         runtime: &BackgroundRuntime,
+        action: impl Fn(usize) + Send + Sync + 'static,
         told: impl Fn(Reach) + Send + Sync + 'static,
     ) -> Self {
+        let matched = bindings
+            .iter()
+            .filter_map(|binding| {
+                Some(matcher::Binding::new(
+                    binding.id,
+                    binding.action,
+                    binding.key.as_ref()?.codes(),
+                ))
+            })
+            .collect();
+        *ENGINE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Engine {
+            matcher: matcher::Matcher::new(matched),
+            action: Arc::new(action),
+        });
         let reach = Arc::new(Mutex::new(Reach::Asking));
         let shared = reach.clone();
-        let scancode = key.scancode;
-        let report = Arc::new(move |now: Reach| {
-            let focused = matches!(now, Reach::Focused(_));
-            FOCUSED_KEY.store(if focused { scancode } else { NONE }, Ordering::Relaxed);
-            *shared
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = now.clone();
+        let report: Report = Arc::new(move |now| {
+            release();
+            FOCUSED.store(matches!(now, Reach::Focused(_)), Ordering::Relaxed);
+            *shared.lock().unwrap_or_else(|p| p.into_inner()) = now.clone();
             told(now);
         });
         #[cfg(target_os = "linux")]
-        let global = linux::Global::start(&key, runtime, report);
+        let global = linux::Global::start(&bindings, runtime, report);
         #[cfg(windows)]
         let global = {
             let _ = runtime;
-            windows::Hook::start(scancode, report)
+            windows::Hook::start(report)
         };
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -239,29 +374,29 @@ impl Watcher {
             ));
         }
         Self {
-            key,
+            bindings,
             reach,
             #[cfg(any(target_os = "linux", windows))]
             _global: global,
         }
     }
-
-    pub fn key(&self) -> &Keybind {
-        &self.key
+    pub fn bindings(&self) -> &[Binding] {
+        &self.bindings
     }
-
     pub fn reach(&self) -> Reach {
-        self.reach
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.reach.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
-
 impl Drop for Watcher {
     fn drop(&mut self) {
-        FOCUSED_KEY.store(NONE, Ordering::Relaxed);
-        yapfast_core::push_to_talk::hold(false);
+        // End and join the old native listener before another manager starts.
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self._global = None;
+        }
+        FOCUSED.store(false, Ordering::Relaxed);
+        release();
+        *ENGINE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
 
@@ -294,7 +429,22 @@ mod linux {
         zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
     };
 
-    use super::{Keybind, Reach, Report};
+    use super::{Binding, Reach, Report};
+
+    fn shortcut_id(id: u64) -> String {
+        if id == 0 {
+            SHORTCUT.into()
+        } else {
+            format!("keybind-{id}")
+        }
+    }
+    fn binding_id(id: &str) -> Option<u64> {
+        if id == SHORTCUT {
+            Some(0)
+        } else {
+            id.strip_prefix("keybind-")?.parse().ok()
+        }
+    }
 
     /// A global key on Wayland or X11; stops when dropped.
     pub enum Global {
@@ -305,15 +455,19 @@ mod linux {
     impl Global {
         /// Wayland's desktops grab keys through the portal; X11 lets any
         /// client hear every key.
-        pub fn start(key: &Keybind, runtime: &BackgroundRuntime, report: Report) -> Option<Self> {
+        pub fn start(
+            bindings: &[Binding],
+            runtime: &BackgroundRuntime,
+            report: Report,
+        ) -> Option<Self> {
             let wayland =
                 std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
             if wayland {
                 report(Reach::Asking);
-                let trigger = key.trigger.clone();
+                let bindings = bindings.to_vec();
                 return Some(Global::Portal {
                     _session: runtime.spawn(async move {
-                        if let Err(error) = portal(trigger, &report).await {
+                        if let Err(error) = portal(bindings, &report).await {
                             tracing::info!(
                                 error = format!("{error:#}"),
                                 "no global push-to-talk key through the portal"
@@ -325,7 +479,7 @@ mod linux {
                     }),
                 });
             }
-            match X11::start(key.scancode, report.clone()) {
+            match X11::start(report.clone()) {
                 Ok(x11) => {
                     report(Reach::Everywhere(None));
                     Some(Global::X11 { _events: x11 })
@@ -351,7 +505,7 @@ mod linux {
     /// Binds the key through the GlobalShortcuts portal and holds it as the
     /// desktop says, until the task is dropped, which ends the session with
     /// the connection.
-    async fn portal(trigger: Option<String>, report: &Report) -> Result<()> {
+    async fn portal(bindings: Vec<Binding>, report: &Report) -> Result<()> {
         let connection = Connection::session().await?;
         // Names Yapfast to the portal, which outside a sandbox can't tell
         // the app otherwise; older portals don't have it.
@@ -397,9 +551,19 @@ mod linux {
             _ => bail!("the portal gave no session"),
         };
 
-        let mut wanted = HashMap::from([("description", Value::from("Push to talk"))]);
-        if let Some(trigger) = &trigger {
-            wanted.insert("preferred_trigger", Value::from(trigger.as_str()));
+        let wanted: Vec<_> = bindings
+            .iter()
+            .filter_map(|binding| {
+                let key = binding.key.as_ref()?;
+                let trigger = key.trigger.as_deref()?;
+                let mut details =
+                    HashMap::from([("description", Value::from(super::ACTIONS[binding.action]))]);
+                details.insert("preferred_trigger", Value::from(trigger));
+                Some((shortcut_id(binding.id), details))
+            })
+            .collect();
+        if wanted.is_empty() {
+            bail!("no shortcuts supported by the portal");
         }
         let options = HashMap::from([("handle_token", Value::from(format!("{token}_bind")))]);
         connection
@@ -408,7 +572,7 @@ mod linux {
                 PATH,
                 Some(SHORTCUTS),
                 "BindShortcuts",
-                &(&session, vec![(SHORTCUT, wanted)], "", options),
+                &(&session, wanted, "", options),
             )
             .await?;
         let results = response(&mut signals, &request("bind")).await?;
@@ -440,11 +604,13 @@ mod linux {
                     .body()
                     .deserialize::<(ObjectPath, &str, u64, HashMap<String, OwnedValue>)>()
                 && path == *session
-                && id == SHORTCUT
             {
-                yapfast_core::push_to_talk::hold(held);
+                if let Some(id) = binding_id(id) {
+                    super::shortcut(id, held);
+                }
             }
         }
+        super::release();
         Err(anyhow!("the session bus closed"))
     }
 
@@ -490,14 +656,14 @@ mod linux {
     fn trigger_description(shortcuts: &[(String, HashMap<String, OwnedValue>)]) -> String {
         shortcuts
             .iter()
-            .find(|(id, _)| id == SHORTCUT)
-            .and_then(|(_, details)| {
+            .filter_map(|(_, details)| {
                 match details.get("trigger_description").map(|value| &**value) {
                     Some(Value::Str(text)) => Some(text.to_string()),
                     _ => None,
                 }
             })
-            .unwrap_or_default()
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// XInput 2's raw key events from the root window, which come whatever
@@ -506,10 +672,24 @@ mod linux {
         connection: Arc<RustConnection>,
         window: xproto::Window,
         stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
     }
 
+    fn mouse_code(button: u32) -> Option<u32> {
+        Some(
+            super::MOUSE
+                + match button {
+                    1 => 1,
+                    2 => 3,
+                    3 => 2,
+                    8 => 4,
+                    9 => 5,
+                    _ => return None,
+                },
+        )
+    }
     impl X11 {
-        fn start(scancode: u32, report: Report) -> Result<Self> {
+        fn start(report: Report) -> Result<Self> {
             let (connection, screen) = x11rb::connect(None)?;
             let root = connection.setup().roots[screen].root;
             let version = connection.xinput_xi_query_version(2, 2)?.reply()?;
@@ -536,7 +716,10 @@ mod linux {
                 &[xinput::EventMask {
                     deviceid: xinput::Device::ALL_MASTER.into(),
                     mask: vec![
-                        xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::RAW_KEY_RELEASE,
+                        xinput::XIEventMask::RAW_KEY_PRESS
+                            | xinput::XIEventMask::RAW_KEY_RELEASE
+                            | xinput::XIEventMask::RAW_BUTTON_PRESS
+                            | xinput::XIEventMask::RAW_BUTTON_RELEASE,
                     ],
                 }],
             )?;
@@ -545,22 +728,32 @@ mod linux {
             let stop = Arc::new(AtomicBool::new(false));
             let (waiting, stopped) = (connection.clone(), stop.clone());
             // X11 keycodes are evdev's plus 8.
-            let keycode = scancode + 8;
-            std::thread::Builder::new()
+
+            let worker = std::thread::Builder::new()
                 .name("yapfast-talk-key".into())
                 .spawn(move || {
                     while !stopped.load(Ordering::Relaxed) {
                         match waiting.wait_for_event() {
-                            Ok(Event::XinputRawKeyPress(event)) if event.detail == keycode => {
-                                yapfast_core::push_to_talk::hold(true);
+                            Ok(Event::XinputRawKeyPress(event)) => {
+                                super::input(event.detail.saturating_sub(8), true);
                             }
-                            Ok(Event::XinputRawKeyRelease(event)) if event.detail == keycode => {
-                                yapfast_core::push_to_talk::hold(false);
+                            Ok(Event::XinputRawKeyRelease(event)) => {
+                                super::input(event.detail.saturating_sub(8), false);
+                            }
+                            Ok(Event::XinputRawButtonPress(event)) => {
+                                if let Some(key) = mouse_code(event.detail) {
+                                    super::input(key, true);
+                                }
+                            }
+                            Ok(Event::XinputRawButtonRelease(event)) => {
+                                if let Some(key) = mouse_code(event.detail) {
+                                    super::input(key, false);
+                                }
                             }
                             Ok(_) => {}
                             Err(error) => {
                                 tracing::warn!(%error, "lost the X server's keys");
-                                yapfast_core::push_to_talk::hold(false);
+                                super::release();
                                 report(Reach::Focused("Yapfast lost the X server's keys"));
                                 break;
                             }
@@ -571,6 +764,7 @@ mod linux {
                 connection,
                 window,
                 stop,
+                worker: Some(worker),
             })
         }
     }
@@ -584,6 +778,9 @@ mod linux {
                 self.connection
                     .send_event(false, self.window, xproto::EventMask::NO_EVENT, wake);
             let _ = self.connection.flush();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
         }
     }
 
@@ -608,7 +805,8 @@ mod linux {
         #[test]
         #[ignore = "needs DISPLAY on a private X server and xdotool"]
         fn x11_hears_the_key_whatever_has_the_focus() {
-            let x11 = X11::start(47, Arc::new(|_| {})).unwrap(); // evdev's V
+            super::super::testing_key(47);
+            let x11 = X11::start(Arc::new(|_| {})).unwrap(); // evdev's V
             let xdotool = |action| {
                 let status = std::process::Command::new("xdotool")
                     .args([action, "v"])
@@ -739,6 +937,7 @@ mod linux {
         #[test]
         #[ignore = "needs a private session bus"]
         fn the_portal_binds_the_key_and_holds_it() {
+            super::super::testing_key(47);
             let server = zbus::blocking::connection::Builder::session()
                 .unwrap()
                 .name(PORTAL)
@@ -751,7 +950,22 @@ mod linux {
             let heard = told.clone();
             let report: Report = Arc::new(move |reach| heard.lock().unwrap().push(reach));
             let runtime = BackgroundRuntime::new().unwrap();
-            let _task = runtime.spawn(async move { portal(Some("v".into()), &report).await });
+            let _task = runtime.spawn(async move {
+                portal(
+                    vec![Binding {
+                        id: 0,
+                        action: 0,
+                        key: Some(super::super::Keybind {
+                            scancode: 47,
+                            name: "V".into(),
+                            trigger: Some("v".into()),
+                            with: vec![],
+                        }),
+                    }],
+                    &report,
+                )
+                .await
+            });
             let until = Instant::now() + Duration::from_secs(5);
             while !yapfast_core::push_to_talk::held() {
                 assert!(
@@ -771,107 +985,157 @@ mod linux {
 
 #[cfg(windows)]
 mod windows {
-    use std::{
-        ptr,
-        sync::{
-            atomic::{AtomicU32, Ordering},
-            mpsc,
-        },
-    };
-
+    use super::{Reach, Report};
+    use std::{ptr, sync::mpsc, thread::JoinHandle};
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
-        UI::WindowsAndMessaging::{
-            CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
-            PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
-            WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        UI::{
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
+            },
+            WindowsAndMessaging::{
+                CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
+                MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+                UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
+                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+                WM_XBUTTONUP,
+            },
         },
     };
 
-    use super::{Reach, Report};
-
-    /// The key the hook watches, as winit's scan code.
-    static KEY: AtomicU32 = AtomicU32::new(super::NONE);
-
-    /// A low-level keyboard hook on a thread of its own, which sees every
-    /// key, its release included, and passes each on. Removed when dropped.
     pub struct Hook {
         thread: u32,
+        worker: Option<JoinHandle<()>>,
     }
-
     impl Hook {
-        pub fn start(scancode: u32, report: Report) -> Option<Self> {
-            KEY.store(scancode, Ordering::Relaxed);
-            let (started, thread) = mpsc::sync_channel(1);
-            let spawned = std::thread::Builder::new()
-                .name("yapfast-talk-key".into())
+        pub fn start(report: Report) -> Option<Self> {
+            let (started, ready) = mpsc::sync_channel(1);
+            let worker = std::thread::Builder::new()
+                .name("yapfast-keybinds".into())
                 .spawn(move || {
-                    // SAFETY: the hook procedure below only reads the event
-                    // Windows hands it; the message loop runs on this thread,
-                    // which the hook needs, until WM_QUIT.
+                    // SAFETY: native callbacks only inspect Windows' event structures.
                     unsafe {
-                        let hook = SetWindowsHookExW(
-                            WH_KEYBOARD_LL,
-                            Some(proc),
-                            GetModuleHandleW(ptr::null()),
-                            0,
-                        );
-                        if hook.is_null() {
+                        let module = GetModuleHandleW(ptr::null());
+                        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), module, 0);
+                        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
+                        if keyboard.is_null() || mouse.is_null() {
+                            if !keyboard.is_null() {
+                                UnhookWindowsHookEx(keyboard);
+                            }
+                            if !mouse.is_null() {
+                                UnhookWindowsHookEx(mouse);
+                            }
                             let _ = started.send(None);
                             return;
                         }
-                        let _ = started.send(Some(GetCurrentThreadId()));
+                        if let Some(engine) = super::ENGINE
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_mut()
+                        {
+                            // Query outside the callbacks: do not trigger keys held when
+                            // the recorder/settings page stopped listening.
+                            for scan in 0..256u32 {
+                                for extended in [0, 0xE000] {
+                                    let key = scan | extended;
+                                    let vk = MapVirtualKeyW(key, MAPVK_VSC_TO_VK_EX);
+                                    if vk != 0 && GetAsyncKeyState(vk as i32) < 0 {
+                                        engine.matcher.block(key);
+                                    }
+                                }
+                            }
+                            for (button, vk) in [(1, 1), (2, 2), (3, 4), (4, 5), (5, 6)] {
+                                if GetAsyncKeyState(vk) < 0 {
+                                    engine.matcher.block(super::MOUSE + button);
+                                }
+                            }
+                        }
                         let mut message: MSG = std::mem::zeroed();
+                        PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                        let _ = started.send(Some(GetCurrentThreadId()));
                         while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {}
-                        UnhookWindowsHookEx(hook);
+                        UnhookWindowsHookEx(keyboard);
+                        UnhookWindowsHookEx(mouse);
                     }
-                });
-            let thread = spawned.ok().and_then(|_| thread.recv().ok().flatten());
-            match thread {
+                    super::release();
+                })
+                .ok()?;
+            match ready.recv().ok().flatten() {
                 Some(thread) => {
                     report(Reach::Everywhere(None));
-                    Some(Self { thread })
+                    Some(Self {
+                        thread,
+                        worker: Some(worker),
+                    })
                 }
                 None => {
-                    report(Reach::Focused(
-                        "Windows didn't let Yapfast watch keys in other apps",
-                    ));
+                    let _ = worker.join();
+                    report(Reach::Focused("Windows didn't allow background keybinds"));
                     None
                 }
             }
         }
     }
-
     impl Drop for Hook {
         fn drop(&mut self) {
-            KEY.store(super::NONE, Ordering::Relaxed);
-            // SAFETY: posting to a thread id is harmless if it has ended.
+            // SAFETY: this message ends our own hook thread's message loop.
             unsafe {
                 PostThreadMessageW(self.thread, WM_QUIT, 0, 0);
             }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
         }
     }
-
-    /// Notes the push-to-talk key going down or up, and passes every key on.
     unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
-            // SAFETY: for HC_ACTION, lparam points at the key's details.
+            // SAFETY: HC_ACTION supplies a KBDLLHOOKSTRUCT for this callback.
             let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            let extended = if key.flags & LLKHF_EXTENDED != 0 {
+            // Virtual-key input from accessibility tools may omit the scan code.
+            let scan = if key.scanCode == 0 {
+                unsafe { MapVirtualKeyW(key.vkCode, MAPVK_VK_TO_VSC_EX) }
+            } else {
+                key.scanCode
+            } | if key.flags & LLKHF_EXTENDED != 0 {
                 0xE000
             } else {
                 0
             };
-            if key.scanCode | extended == KEY.load(Ordering::Relaxed) {
-                match wparam as u32 {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => yapfast_core::push_to_talk::hold(true),
-                    WM_KEYUP | WM_SYSKEYUP => yapfast_core::push_to_talk::hold(false),
-                    _ => {}
-                }
+            match wparam as u32 {
+                WM_KEYDOWN | WM_SYSKEYDOWN => super::input(scan, true),
+                WM_KEYUP | WM_SYSKEYUP => super::input(scan, false),
+                _ => {}
             }
         }
-        // SAFETY: the next hook gets the event as it came.
+        // SAFETY: every event continues unmodified to the target application.
+        unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+    }
+    unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32 {
+            let event = match wparam as u32 {
+                WM_LBUTTONDOWN => Some((1, true)),
+                WM_LBUTTONUP => Some((1, false)),
+                WM_RBUTTONDOWN => Some((2, true)),
+                WM_RBUTTONUP => Some((2, false)),
+                WM_MBUTTONDOWN => Some((3, true)),
+                WM_MBUTTONUP => Some((3, false)),
+                WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                    // SAFETY: HC_ACTION supplies the mouse event structure.
+                    let key = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+                    Some((
+                        if key.mouseData >> 16 == 1 { 4 } else { 5 },
+                        wparam as u32 == WM_XBUTTONDOWN,
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((key, down)) = event {
+                super::input(super::MOUSE + key, down);
+            }
+        }
+        // SAFETY: preserve other apps' mouse handling.
         unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
     }
 
@@ -921,7 +1185,8 @@ mod windows {
         #[test]
         #[ignore = "types into the desktop"]
         fn the_hook_hears_the_key_go_down_and_up() {
-            let hook = Hook::start(0x2F, Arc::new(|_| {})).expect("no hook"); // V
+            super::super::testing_key(0x2F);
+            let hook = Hook::start(Arc::new(|_| {})).expect("no hook"); // V
             send(0x2F, false);
             wait_held(true);
             send(0x2F, true);

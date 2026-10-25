@@ -1078,10 +1078,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             state.borrow_mut().delete_theme(&window);
         }
     });
+    keybinds::bind(window, adapter);
+    let state = adapter.clone();
     let weak = window.as_weak();
     window.on_record_talk_key(move |on| {
         if let Some(window) = weak.upgrade() {
-            window.set_talk_recording(on);
+            state.borrow_mut().record_keybind(&window, -1, on);
         }
     });
     let state = adapter.clone();
@@ -1776,7 +1778,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     window.on_toggle_mute(move || {
         if let Some(window) = weak.upgrade() {
             if !state.borrow().app.state.voice.active() {
-                state.borrow_mut().toggle_on_join(&window, false);
+                state.borrow_mut().toggle_on_join(Some(&window), false);
                 return;
             }
             let muted = state.borrow().app.state.voice.muted;
@@ -2175,7 +2177,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     window.on_toggle_deafen(move || {
         if let Some(window) = weak.upgrade() {
             if !state.borrow().app.state.voice.active() {
-                state.borrow_mut().toggle_on_join(&window, true);
+                state.borrow_mut().toggle_on_join(Some(&window), true);
                 return;
             }
             let deafened = state.borrow().app.state.voice.deafened;

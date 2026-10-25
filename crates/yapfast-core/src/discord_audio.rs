@@ -547,7 +547,12 @@ impl Processing {
                 crate::push_to_talk::held(),
                 crate::push_to_talk::release_delay_ms(),
             );
-            return self.gate.pass(&self.samples, sending);
+            return self
+                .gate
+                .pass(&self.samples, sending && !crate::push_to_talk::suppressed());
+        }
+        if crate::push_to_talk::suppressed() {
+            return self.gate.pass(&self.samples, false);
         }
         self.gate.sensitivity = crate::noise::sensitivity();
         self.gate.block(&self.samples, level, speech)

@@ -552,6 +552,19 @@ fn push_to_talk_keeps_its_mode_key_and_release_delay() {
 }
 
 #[test]
+fn custom_combinations_preserve_old_ptt_settings_and_roundtrip() {
+    let old: Layout =
+        serde_json::from_str(r#"{"push_to_talk_key":{"scancode":47,"name":"V"}}"#).unwrap();
+    assert!(old.keybinds.is_empty());
+    assert!(old.push_to_talk_key.unwrap().with.is_empty());
+    let configured:Layout=serde_json::from_str(r#"{"keybinds":[{"id":7,"action":2,"key":{"scancode":50,"name":"Left Ctrl + M","with":[29]}},{"id":8,"action":1,"key":{"scancode":1048580,"name":"Mouse 4"}}]}"#).unwrap();
+    let restored: Layout =
+        serde_json::from_slice(&serde_json::to_vec(&configured).unwrap()).unwrap();
+    assert_eq!(restored.keybinds, configured.keybinds);
+    assert_eq!(restored.keybinds[0].key.as_ref().unwrap().with, [29]);
+}
+
+#[test]
 fn each_sounds_own_volume_counts_only_while_adjusting_each() {
     i_slint_backend_testing::init_no_event_loop();
     let defaults: Layout = serde_json::from_str("{}").unwrap();

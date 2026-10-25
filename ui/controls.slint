@@ -3,6 +3,7 @@ import { Theme, Tip, Middle, Label } from "theme.slint";
 
 // A labelled action. Primary is marigold, danger red, ghost transparent until hovered.
 export component ActionButton inherits Rectangle {
+    out property <bool> hovered: pointer.has-hover;
     in property <string> text;
     in property <string> label: root.text;
     in property <image> icon;

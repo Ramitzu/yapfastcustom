@@ -338,6 +338,7 @@ export component SettingsScreen inherits Rectangle {
         { text: "My account", icon: @image-url("icons/user.svg"), id: 0 },
         { text: "Appearance", icon: @image-url("icons/palette.svg"), id: 7 },
         { text: "Voice & video", icon: @image-url("icons/headphones.svg"), id: 1 },
+        { text: "Keybinds", icon: @image-url("icons/settings.svg"), id: 9 },
         { text: "Messages", icon: @image-url("icons/message-circle.svg"), id: 2 },
         { text: "Notifications", icon: @image-url("icons/bell.svg"), id: 3 },
         { text: "Sounds", icon: @image-url("icons/volume-2.svg"), id: 5 },
@@ -350,6 +351,7 @@ export component SettingsScreen inherits Rectangle {
         { text: "My account", icon: @image-url("icons/user.svg"), id: 0 },
         { text: "Appearance", icon: @image-url("icons/palette.svg"), id: 7 },
         { text: "Voice & video", icon: @image-url("icons/headphones.svg"), id: 1 },
+        { text: "Keybinds", icon: @image-url("icons/settings.svg"), id: 9 },
         { text: "Messages", icon: @image-url("icons/message-circle.svg"), id: 2 },
         { text: "Notifications", icon: @image-url("icons/bell.svg"), id: 3 },
         { text: "Sounds", icon: @image-url("icons/volume-2.svg"), id: 5 },
@@ -461,6 +463,7 @@ export component VoiceSettings inherits VerticalLayout {
     /// the next key pressed becomes it.
     in property <string> talk-key;
     in-out property <bool> talk-recording;
+    callback recorder-hovered(bool);
     /// How long the microphone keeps sending after the key comes up, in ms.
     in-out property <int> talk-delay: 20;
     /// Where the key works: in every app, or only in Yapfast and why.
@@ -593,19 +596,20 @@ export component VoiceSettings inherits VerticalLayout {
                 accessible-value: root.talk-key != "" ? root.talk-key : "No keybind set";
                 Text {
                     x: 12px; width: parent.width - 24px; overflow: elide; font-size: 14px;
-                    text: root.talk-recording ? "Press a key..." : root.talk-key != "" ? root.talk-key : "No keybind set";
+                    text: root.talk-recording ? "Press keys, then release..." : root.talk-key != "" ? root.talk-key : "No keybind set";
                     color: root.talk-key != "" && !root.talk-recording ? Theme.text : Theme.muted;
                     font-weight: root.talk-key != "" && !root.talk-recording ? 600 : 400;
                 }
             }
-            ActionButton {
+            talk-recorder := ActionButton {
+                changed hovered => {root.recorder-hovered(self.hovered);}
                 text: root.talk-recording ? "Stop recording" : root.talk-key == "" ? "Record keybind" : "Edit keybind";
                 danger: root.talk-recording;
                 clicked => { root.record-talk-key(!root.talk-recording); }
             }
         }
         Label {
-            text: root.talk-recording ? "Press the key to hold while you talk. Escape stops without changing it."
+            text: root.talk-recording ? "Press a key, combination or mouse button, then release. Escape cancels."
                 : root.talk-key == "" ? "Push to talk is on, but no keybind is set, so your microphone sends nothing."
                 : root.talk-note;
         }
@@ -1257,4 +1261,47 @@ export component DiscordSettings inherits VerticalLayout {
         checked: root.hide-blocked;
         toggled(hide) => { root.hide-blocked-toggled(hide); }
     }
+}
+
+export struct KeybindRow { action: int, key: string }
+export component KeybindSettings inherits VerticalLayout {
+    in property <[KeybindRow]> rows;
+    in property <int> recording: -1;
+    in property <bool> listening;
+    in property <string> note;
+    callback add;
+    callback edit(int,int);
+    callback remove(int);
+    callback record(int);
+    callback record-hovered(int,bool);
+    spacing: 16px;
+    SettingsTitle { text: "Keybinds"; }
+    if root.note != "": Label {text: root.note;}
+    Label { text: "Choose an action and record a key, combination, or mouse button. Keybinds are paused while you edit this page."; }
+    for row[index] in root.rows: Rectangle {
+        background: Theme.sidebar; border-radius: 8px;
+        height: content.preferred-height;
+        content := VerticalLayout {
+            padding: 12px; spacing: 8px;
+            Picker {
+                model: ["Push to talk", "Push to mute", "Toggle mute", "Toggle deafen", "Toggle voice activity", "Disconnect"];
+                chosen: row.action; accessible-label: "Keybind action";
+                selected => {root.edit(index,self.current-index);}
+            }
+            Text { text: root.listening && root.recording==index ? "Press keys, then release..." : row.key; color: Theme.text; font-size: 14px; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px;
+                ActionButton {
+                    property <bool> cancelling: root.listening && root.recording==index && self.hovered;
+                    changed cancelling => {root.record-hovered(index,self.cancelling);}
+                    text: root.listening && root.recording==index ? "Cancel recording" : "Record keybind";
+                    clicked => {root.record(index);}
+                }
+                ActionButton {text: "Remove"; danger: true; clicked => {root.remove(index);} }
+                Rectangle {horizontal-stretch: 1;}
+            }
+        }
+    }
+    ActionButton {text: "Add a keybind"; clicked => {root.add();} }
+    Label {text: "Escape cancels recording. Push to talk also uses the key and release delay in Voice & video. Push to mute temporarily silences the mic without changing your mute setting.";}
 }

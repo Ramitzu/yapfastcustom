@@ -45,6 +45,7 @@ mod callbacks;
 mod channel_settings;
 mod games;
 mod gifs;
+mod keybinds;
 mod menus;
 mod messages;
 #[cfg(windows)]
@@ -280,13 +281,7 @@ const ZOOM_NOTE: Duration = Duration::from_millis(1200);
 /// with Ctrl and +, - and 0 or the scroll wheel, keeping the level in the
 /// layout, and takes files dropped on it.
 fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
-    use slint::winit_030::{
-        EventResult,
-        winit::{
-            event::{ElementState, WindowEvent},
-            keyboard::{Key, NamedKey},
-        },
-    };
+    use slint::winit_030::{EventResult, winit::event::WindowEvent};
     let saved = zoom::saved(adapter.borrow().layout.zoom);
     let adapter = Rc::downgrade(adapter);
     let (to, weak) = (adapter.clone(), window.as_weak());
@@ -450,32 +445,12 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                         }
                     });
                 }
-                crate::push_to_talk::window_event(event);
-                // While recording the push-to-talk key, the next key becomes
-                // it, and Escape stops; either way only the recorder sees it.
-                if let WindowEvent::KeyboardInput { event: key, .. } = event
-                    && key.state == ElementState::Pressed
-                    && let Some(window) = weak.upgrade()
-                    && window.get_talk_recording()
+                if let (Some(adapter), Some(window)) = (adapter.upgrade(), weak.upgrade())
+                    && adapter.borrow_mut().record_input(&window, event)
                 {
-                    if !key.repeat {
-                        window.set_talk_recording(false);
-                        let recorded = (key.logical_key != Key::Named(NamedKey::Escape))
-                            .then(|| crate::push_to_talk::Keybind::recorded(key))
-                            .flatten();
-                        if let Some(recorded) = recorded {
-                            let (adapter, weak) = (adapter.clone(), weak.clone());
-                            slint::Timer::single_shot(Duration::ZERO, move || {
-                                if let (Some(adapter), Some(window)) =
-                                    (adapter.upgrade(), weak.upgrade())
-                                {
-                                    adapter.borrow_mut().set_talk_key(&window, recorded);
-                                }
-                            });
-                        }
-                    }
                     return EventResult::PreventDefault;
                 }
+                crate::push_to_talk::window_event(event);
                 let step = match keys.event(event) {
                     zoom::Outcome::Pass => return EventResult::Propagate,
                     zoom::Outcome::Taken => return EventResult::PreventDefault,
@@ -924,6 +899,8 @@ struct Layout {
     input_mode: InputMode,
     push_to_talk_key: Option<crate::push_to_talk::Keybind>,
     push_to_talk_release_delay: Option<u32>,
+    keybinds: Vec<crate::push_to_talk::Binding>,
+    keybind_sequence: u64,
     /// How loud people sound in calls, and their streams, by Discord or
     /// Matrix user id; see [`yapfast_core::volume`]. Unlisted people are as they
     /// come.
@@ -1539,6 +1516,7 @@ struct Adapter {
     /// Watches the push-to-talk key while push to talk is on and it's set,
     /// with or without the window.
     talk_key: Option<crate::push_to_talk::Watcher>,
+    recording_keys: Vec<crate::push_to_talk::Keybind>,
     /// Previews of the pictures waiting in the composer, by file; `None` while
     /// one is read, or when it can't be.
     thumbnails: HashMap<PathBuf, Option<pictures::Thumbnail>>,
@@ -1718,6 +1696,7 @@ impl Adapter {
                 #[cfg(feature = "discord")]
                 gate_meter: None,
                 talk_key: None,
+                recording_keys: Vec::new(),
                 thumbnails: HashMap::new(),
                 pasted: None,
                 drag_over: false,
@@ -1738,30 +1717,57 @@ impl Adapter {
     /// Starts, changes or stops watching the push-to-talk key as settings
     /// say, and shows where it works.
     fn watch_talk_key(&mut self, window: &YapfastWindow) {
-        let wanted = self
-            .layout
-            .push_to_talk_key
-            .as_ref()
-            .filter(|_| self.layout.input_mode == InputMode::PushToTalk);
-        if self
+        let mut wanted = Vec::new();
+        if !window.get_keybinds_paused() {
+            if let Some(key) = &self.layout.push_to_talk_key {
+                wanted.push(crate::push_to_talk::Binding {
+                    id: 0,
+                    action: 0,
+                    key: Some(key.clone()),
+                });
+            }
+            for binding in &self.layout.keybinds {
+                if let Some(key) = &binding.key
+                    && binding.action < crate::push_to_talk::ACTIONS.len()
+                    && !wanted.iter().any(|other| {
+                        other.action == binding.action
+                            && other
+                                .key
+                                .as_ref()
+                                .is_some_and(|other| other.codes() == key.codes())
+                    })
+                {
+                    wanted.push(binding.clone());
+                }
+            }
+        }
+        if self.talk_key.as_ref().map(|watcher| watcher.bindings())
+            != (!wanted.is_empty()).then_some(wanted.as_slice())
+        {
+            self.talk_key = None;
+            if !wanted.is_empty() {
+                let weak = window.as_weak();
+                self.talk_key = Some(crate::push_to_talk::Watcher::start(
+                    wanted,
+                    &self.runtime,
+                    |action| {
+                        let _ = slint::invoke_from_event_loop(move || shell::keybind(action));
+                    },
+                    move |reach| {
+                        let _ = weak.upgrade_in_event_loop(move |window| {
+                            window.set_talk_note(reach.note().into())
+                        });
+                    },
+                ));
+            }
+        }
+        let note = self
             .talk_key
             .as_ref()
-            .map(crate::push_to_talk::Watcher::key)
-            != wanted
-        {
-            // The old one goes first, ending its portal session.
-            self.talk_key = None;
-            self.talk_key = wanted.cloned().map(|key| {
-                let weak = window.as_weak();
-                crate::push_to_talk::Watcher::start(key, &self.runtime, move |reach| {
-                    let _ = weak.upgrade_in_event_loop(move |window| {
-                        window.set_talk_note(reach.note().into());
-                    });
-                })
-            });
-        }
-        let note = self.talk_key.as_ref().map(|watcher| watcher.reach().note());
-        window.set_talk_note(note.unwrap_or_default().into());
+            .map(|watcher| watcher.reach().note())
+            .unwrap_or_default();
+        window.set_talk_note(note.into());
+        self.show_keybinds(window);
     }
 
     /// Makes a recorded key the push-to-talk key.
@@ -2142,7 +2148,7 @@ impl Adapter {
 
     /// Out of a call, mutes or deafens the next one, or stops doing so, with
     /// the sound it makes in a call. Unmuting undeafens, as in a call.
-    fn toggle_on_join(&mut self, window: &YapfastWindow, deafen: bool) {
+    fn toggle_on_join(&mut self, window: Option<&YapfastWindow>, deafen: bool) {
         let layout = &mut self.layout;
         let sound = if deafen {
             layout.deafen_on_join = !layout.deafen_on_join;
@@ -2159,8 +2165,10 @@ impl Adapter {
             layout.unmute_on_join = Some(unmute);
             if unmute { Sound::Unmute } else { Sound::Mute }
         };
-        window.set_unmute_on_join(layout.unmute_on_join.unwrap_or(true));
-        window.set_deafen_on_join(layout.deafen_on_join);
+        if let Some(window) = window {
+            window.set_unmute_on_join(layout.unmute_on_join.unwrap_or(true));
+            window.set_deafen_on_join(layout.deafen_on_join);
+        }
         layout.write(&self.root);
         self.play(sound);
     }

@@ -21,6 +21,18 @@ pub const MOST_RELEASE_DELAY: u32 = 2000;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
+static SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// A temporary push-to-mute override, independent of the account's mute state.
+pub fn suppress(held: bool) {
+    if SUPPRESSED.swap(held, Ordering::Relaxed) != held {
+        CHANGES.send_replace(());
+    }
+}
+
+pub fn suppressed() -> bool {
+    SUPPRESSED.load(Ordering::Relaxed)
+}
 static DELAY: AtomicU32 = AtomicU32::new(DEFAULT_RELEASE_DELAY);
 /// When the key last came up, in milliseconds since [`START`].
 static RELEASED: AtomicU64 = AtomicU64::new(0);
@@ -71,6 +83,9 @@ pub fn held() -> bool {
 /// the release delay ago. Always true outside push-to-talk, where the voice
 /// gate decides.
 pub fn sending() -> bool {
+    if suppressed() {
+        return false;
+    }
     if !on() {
         return true;
     }

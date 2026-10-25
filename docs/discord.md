@@ -641,8 +641,23 @@ Discord has no default key, and neither does Yapfast. "Record keybind" takes
 the next key pressed, and Escape stops without changing it; until there's a
 key, settings say the microphone sends nothing. Yapfast keeps the key by its
 scan code (`push_to_talk_key`), so it's the same key on any keyboard layout,
-with its name and, for the portal below, its keysym. One key, without
-modifiers; mouse buttons can't be recorded.
+with its name and, for the portal below, its keysym. Record a keyboard
+combination or mouse button by pressing its keys and releasing one; Escape
+cancels. Existing single-key settings continue to work.
+
+Settings → Keybinds adds other shortcuts: push to talk, push to mute, toggle
+mute, toggle deafen, toggle voice activity and disconnect. They use the same
+platform listener and existing call commands, including with the window closed
+to the tray. A toggle runs once per press; held push-to-talk bindings combine,
+and push to mute is temporary, leaving manual mute/deafen choices intact.
+Execution pauses on the Keybinds page and while recording. Closing or changing
+the settings page cancels recording. Overlapping combinations show a warning.
+
+Windows and X11 support keyboard combinations and mouse buttons. Wayland uses
+the desktop's accepted keyboard shortcuts; mouse bindings are not offered by
+this portal path. A desktop without the portal retains the focused-window
+fallback. The Keybinds page uses the current settings components and local
+layout storage; it introduces no new service or plugin runtime.
 
 `crates/yapfast-core/src/push_to_talk.rs` keeps the mode, whether the key is
 down and the delay in atomics. The microphone reads them each 10 ms block,
@@ -667,8 +682,8 @@ unmuted in voice activation.
 Where none of these works, as on a wlroots desktop such as Sway, which has no
 GlobalShortcuts, the window's own key events stand in, so the key works while
 Yapfast is in front, and settings say so, as Discord's browser client does.
-Losing the focus lets the key go. The watcher runs while push to talk is on
-and a key is set, in calls or not, and with the window closed to the tray:
+Losing the focus lets the key go in the focused-window fallback. The watcher
+runs while any shortcut is configured, in calls or not, and with the window closed to the tray:
 a thread blocked on the X server or in the hook's message loop, or the
 portal's task on the network runtime. Its crates, zbus, x11rb with XInput,
 xkeysym and futures-util, were already in the lock file through

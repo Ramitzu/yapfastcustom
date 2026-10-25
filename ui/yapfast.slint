@@ -29,7 +29,7 @@ import { PersonRow, CallLink, CallLinkCard, LinkTouch, SignalIcon, VoiceDock, St
 import { ServerRow, RoomRow, StatusDot, ServerRail, ServerHeader, RoomList } from "rail.slint";
 import { StagedFile, StagedTile, Composer, MentionRow, MentionList, EmojiSuggestions, RequestBar } from "composer.slint";
 import { EmojiCell, EmojiRow, EmojiSection, MessageRow, ReactionToggle, EmojiButton, EmojiPicker, MessageMenu, MessageGallery, MessageStickers, FileCard, MessageContent, EmbedView, BotTag, NoConversation, ConversationStart, HistoryEdge, UnreadBar, PresentBar, ImageViewer, VideoViewer, VideoPlayer, Polls } from "messages.slint";
-import { SettingsRow, SettingsScreen, AccountSettings, AppearanceSettings, ThemeCard, ThemeColour, VoiceSettings, MessageSettings, NotificationSettings, SoundSettings, AdvancedSettings, DiscordLinkSettings, DiscordSettings, GameActivitySettings, GameExecutable } from "settings.slint";
+import { KeybindRow, KeybindSettings, SettingsRow, SettingsScreen, AccountSettings, AppearanceSettings, ThemeCard, ThemeColour, VoiceSettings, MessageSettings, NotificationSettings, SoundSettings, AdvancedSettings, DiscordLinkSettings, DiscordSettings, GameActivitySettings, GameExecutable } from "settings.slint";
 import { MemberRow, ProfileData, ProfileServerRow, MemberPanel, ProfileCard, ServerCard, RoleCard } from "people.slint";
 import { RequestRow, FriendRow, FriendsScreen, HeaderTab, RequestsScreen, AddFriendDialog } from "friends.slint";
 import { ContactRow, ForwardRow, ReactionPill, ReactorRow, StatusDialog, NewDmDialog, ForwardDialog, ReactionsDialog, StatusMenu, PersonPrompt, PersonDialog, LeavingDialog, PollAnswerDraft, PollDialog } from "dialogs.slint";
@@ -44,6 +44,8 @@ import { FoundRow, PickRow, ThreadRow, HeaderSearch, PinsPopover, ThreadsPopover
 import { ThreadPanel, NewThreadPanel } from "thread.slint";
 import { PostTag, PostRow, PostTagChoice, ForumPanel } from "forum.slint";
 import { BrowseRow, BrowseScreen } from "browse.slint";
+
+export { KeybindRow } from "settings.slint";
 
 // Rust sees these, besides YapfastWindow.
 export { Theme, Badges, Popup } from "theme.slint";
@@ -947,6 +949,7 @@ export component YapfastWindow inherits Window {
     in-out property <bool> settings-open;
     // Closing settings stops linking Discord there.
     changed settings-open => {
+        if !root.settings-open {root.talk-recording=false;}
         if !self.settings-open && self.link-phase != 0 { self.cancel-discord-link(); }
         if !self.settings-open { self.camera-testing = false; }
         if !self.settings-open && self.theme-editor { self.cancel-theme(); }
@@ -982,6 +985,19 @@ export component YapfastWindow inherits Window {
     in-out property <int> talk-delay: 20;
     in-out property <string> talk-note;
     callback record-talk-key(bool);
+    in-out property <[KeybindRow]> keybind-rows;
+    in-out property <string> keybind-note;
+    in-out property <int> keybind-recording: -1;
+    property <int> keybind-hovered-row: -1;
+    property <bool> talk-recorder-hovered;
+    out property <bool> keybind-cancel-hovered: root.keybind-recording<0 ? root.talk-recorder-hovered : root.keybind-hovered-row==root.keybind-recording;
+    out property <bool> keybinds-paused: (root.settings-open && root.settings-section==9) || root.talk-recording;
+    changed keybinds-paused => {root.keybinds-state-changed();}
+    callback keybinds-state-changed;
+    callback add-keybind;
+    callback edit-keybind(int,int);
+    callback remove-keybind(int);
+    callback record-keybind(int);
     in-out property <bool> share-typing: true;
     in-out property <bool> notifications: true;
     in-out property <bool> notification-text: true;
@@ -1037,7 +1053,7 @@ export component YapfastWindow inherits Window {
     callback save-theme();
     callback cancel-theme();
     callback delete-theme();
-    changed settings-section => { if root.theme-editor && root.settings-section != 7 { root.cancel-theme(); } }
+    changed settings-section => { if root.theme-editor && root.settings-section != 7 { root.cancel-theme(); } root.talk-recording=false; }
     out property <length> message-font-size: root.text-size == 0 ? 14px : root.text-size == 2 ? 18px : 16px;
     // The sidebar keeps 180 to 380px. Dragging also leaves the conversation 420px;
     // the window width cannot enter this binding, because it depends on the layout.
@@ -3202,11 +3218,19 @@ export component YapfastWindow inherits Window {
             input-mode <=> root.input-mode; talk-key: root.talk-key; talk-recording <=> root.talk-recording;
             talk-delay <=> root.talk-delay; talk-note: root.talk-note;
             record-talk-key(on) => { root.record-talk-key(on); }
+            recorder-hovered(on) => {root.talk-recorder-hovered=on;}
             select-microphone(index) => { root.select-microphone(index); }
             select-speaker(index) => { root.select-speaker(index); }
             select-camera(index) => { root.select-camera(index); }
             refresh-devices => { root.refresh-devices(); }
             preferences-changed => { root.preferences-changed(); }
+        }
+        if root.settings-section == 9: KeybindSettings {
+            note: root.keybind-note;
+            rows: root.keybind-rows; recording: root.keybind-recording; listening: root.talk-recording;
+            add => {root.add-keybind();} edit(row,action) => {root.edit-keybind(row,action);}
+            remove(row) => {root.remove-keybind(row);} record(row) => {root.record-keybind(row);}
+            record-hovered(row,on) => {if on {root.keybind-hovered-row=row;} else if root.keybind-hovered-row==row {root.keybind-hovered-row=-1;} }
         }
         if root.settings-section == 2: MessageSettings {
             message-font-size: root.message-font-size;
