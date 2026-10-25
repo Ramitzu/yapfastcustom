@@ -35,6 +35,9 @@ archive with a runtime-incompatible download.
 rust-skia currently reads the part after `file://` literally: on Windows use
 `file://C:/path/to/archive.tar.gz`. The native packaging code accepts this form.
 Source paths are remapped for Rust and Clang before release compilation.
+Build the native Skia wrapper with `-ffile-prefix-map` for both Windows
+backslash and forward-slash home paths too; the packager rejects embedded
+home paths, including C++ header assertions.
 
 ## Build and check
 
