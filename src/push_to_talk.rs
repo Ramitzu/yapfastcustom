@@ -992,7 +992,7 @@ mod windows {
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
+                GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_RSHIFT,
             },
             WindowsAndMessaging::{
                 CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
@@ -1093,16 +1093,7 @@ mod windows {
         if code == HC_ACTION as i32 {
             // SAFETY: HC_ACTION supplies a KBDLLHOOKSTRUCT for this callback.
             let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            // Virtual-key input from accessibility tools may omit the scan code.
-            let scan = if key.scanCode == 0 {
-                unsafe { MapVirtualKeyW(key.vkCode, MAPVK_VK_TO_VSC_EX) }
-            } else {
-                key.scanCode
-            } | if key.flags & LLKHF_EXTENDED != 0 {
-                0xE000
-            } else {
-                0
-            };
+            let scan = scan_code(key);
             match wparam as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => super::input(scan, true),
                 WM_KEYUP | WM_SYSKEYUP => super::input(scan, false),
@@ -1111,6 +1102,20 @@ mod windows {
         }
         // SAFETY: every event continues unmodified to the target application.
         unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+    }
+    fn scan_code(key: &KBDLLHOOKSTRUCT) -> u32 {
+        // Virtual-key input from accessibility tools may omit the scan code.
+        let scan = if key.scanCode == 0 {
+            unsafe { MapVirtualKeyW(key.vkCode, MAPVK_VK_TO_VSC_EX) }
+        } else {
+            key.scanCode
+        };
+        // Right Shift's hook flag differs from its non-extended window scan code.
+        scan | if key.flags & LLKHF_EXTENDED != 0 && key.vkCode != u32::from(VK_RSHIFT) {
+            0xE000
+        } else {
+            0
+        }
     }
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
@@ -1152,6 +1157,54 @@ mod windows {
         };
 
         use super::*;
+
+        #[test]
+        fn right_shift_hook_events_match_recorded_mute_and_deafen_combinations() {
+            let shift = KBDLLHOOKSTRUCT {
+                vkCode: 0xA1,
+                scanCode: 54,
+                flags: LLKHF_EXTENDED,
+                ..Default::default()
+            };
+            let mut matcher = super::super::matcher::Matcher::new(vec![
+                super::super::matcher::Binding::new(1, 2, vec![54, 43]),
+                super::super::matcher::Binding::new(2, 3, vec![54, 40]),
+            ]);
+            let mut actions = Vec::new();
+            for (key, down) in [
+                (scan_code(&shift), true),
+                (43, true),
+                (43, false),
+                (40, true),
+                (40, false),
+                (scan_code(&shift), false),
+            ] {
+                matcher.key(key, down, |action, _| actions.push(action));
+            }
+            assert_eq!(actions, [2, 3]);
+        }
+
+        #[test]
+        fn normalizing_shift_preserves_other_extended_and_virtual_keys() {
+            for (vk, scan, flags, expected) in [
+                (0xA1, 54, 0, 54),
+                (0xA1, 0, LLKHF_EXTENDED, 54),
+                (0xA0, 42, 0, 42),
+                (0xA3, 29, LLKHF_EXTENDED, 0xE01D),
+                (0x25, 75, LLKHF_EXTENDED, 0xE04B),
+                (0x7C, 0, 0, 100),
+            ] {
+                assert_eq!(
+                    scan_code(&KBDLLHOOKSTRUCT {
+                        vkCode: vk,
+                        scanCode: scan,
+                        flags,
+                        ..Default::default()
+                    }),
+                    expected
+                );
+            }
+        }
 
         /// Types a key by its scan code, as a keyboard would.
         fn send(scancode: u16, up: bool) {
