@@ -5,6 +5,34 @@ The original supported Linux/Nix cross-build remains in
 native Windows x64 route for local work. It does not install or replace the app,
 and packaging with this script marks the result as unpublished.
 
+## Everyday local updates
+
+Run `scripts/update-windows-local.cmd`, or the **Update Yapfast** desktop
+shortcut on Rami's PC. This builds the completed local commits in this checkout
+and updates the existing `%LOCALAPPDATA%\Programs\Yapfast` installation.
+Uncommitted work must be finished first. The updater never fetches/pulls Git,
+downloads upstream releases, pushes commits, or creates an installer.
+
+It reuses the native release build and portable/source packaging, with Cargo
+offline. After checking the package and executable, it stops the installed app
+(ending any active call), verifies a fresh backup of its files and on-disk
+settings/state, copies the local build and restarts Yapfast in the tray.
+Copy/start failures restore the verified old files and settings. Existing
+installer/uninstaller files remain in place.
+
+Backups and their SHA-256 manifests stay in `.local/backups/local-updates`;
+they include private account state and must not be uploaded. Credentials in
+Windows Credential Manager are not changed. New build inputs must already
+be prepared locally; missing offline dependencies fail before replacement.
+Windows' installed-app listing continues to use the original installer's
+registration; `BUILD.json` in the app folder identifies the current local build.
+
+Upstream merges remain a separate task, only when Rami asks. After ordinary
+changes, finish checks and local commits, then use this updater. Build an
+installer only when one is explicitly requested.
+
+Updater transaction tests: `py -3.13 scripts/test_update_windows_local.py`.
+
 ## Prepared inputs
 
 Use Visual Studio 2022 C++ tools with a Windows SDK, Python 3.13, the repository's
