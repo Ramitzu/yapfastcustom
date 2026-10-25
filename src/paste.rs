@@ -146,6 +146,9 @@ mod tests {
     use super::*;
 
     #[test]
+    // text/uri-list is used by the Wayland path; Windows uses arboard's
+    // native file_list instead, and Windows paths aren't Unix file URIs.
+    #[cfg(target_os = "linux")]
     fn reads_local_files_from_a_uri_list() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a map #1.txt");

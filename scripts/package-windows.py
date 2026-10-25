@@ -13,6 +13,7 @@ import struct
 import subprocess
 import tempfile
 import urllib.parse
+import urllib.request
 
 from release_package import ROOT, dependency_notices, digest, names_home, source_snapshot, zip_directory
 
@@ -65,6 +66,17 @@ def inno_setup():
 
 def compile_installer(package, version, flavour, output):
     """Compiles packaging/windows/yapfast.iss over the ZIP's files."""
+    if os.name == "nt":
+        compiler = Path(os.environ.get("ISCC", ROOT / ".local/tools/InnoSetup/ISCC.exe"))
+        if not compiler.is_file():
+            raise SystemExit("Set ISCC to the portable Inno Setup compiler")
+        definitions = [f"/DAppVersion={version}", f"/DVersionNumber={version.split('-')[0]}",
+                       f"/DSourceDir={package}", f"/DLicenseFile={ROOT / 'LICENSE'}"]
+        if FLAVOURS[flavour]["edition"]:
+            definitions += [f"/DEdition={FLAVOURS[flavour]['edition']}", f"/DFileSuffix={FLAVOURS[flavour]['suffix']}"]
+        subprocess.run([str(compiler), "/Q", *definitions, f"/O{output}",
+                        str(ROOT / "packaging/windows/yapfast.iss")], check=True, timeout=1800)
+        return output / f"Yapfast-{version}{FLAVOURS[flavour]['suffix']}-windows-x64-setup.exe"
     prefix = inno_setup()
     environment = wine_environment(prefix)
 
@@ -94,6 +106,7 @@ def main():
                         help="the features the executable was built with (default: discord)")
     parser.add_argument("--output", type=Path, help="default: target/dist/FLAVOUR")
     parser.add_argument("--no-installer", action="store_true", help="make only the portable ZIP")
+    parser.add_argument("--local", action="store_true", help="identify an unpublished build and its accompanying source archive")
     args = parser.parse_args()
     flavour = FLAVOURS[args.flavour]
     output = args.output or ROOT / "target/dist" / args.flavour
@@ -144,13 +157,21 @@ def main():
         # The source snapshot goes beside the packages, on the release page,
         # rather than into every install; SOURCE.txt says where.
         source_url = f"https://github.com/yapfast/yapfast/releases/tag/v{version}{flavour['suffix']}"
-        (package / "SOURCE.txt").write_text(
+        source_text = (
             f"The source code of this build of Yapfast {version}"
             + (", with the exact source of\nthe libraries it includes under the AGPL," if rtc else "")
             + " is published with it:\n\n"
             f"  {source_url}\n  {source_path.name}, SHA-256 in BUILD.json\n\n"
             "and in the repository, https://github.com/yapfast/yapfast. The licenses folder\n"
-            "holds every dependency's own license and notices.\n",
+            "holds every dependency's own license and notices.\n"
+        )
+        if args.local:
+            source_text = (f"This is an unpublished local build of Yapfast {version}.\n"
+                           f"Its matching source archive is provided beside the installer:\n  {source_path.name}\n"
+                           "SHA-256 is recorded in BUILD.json. No release has been published.\n"
+                           "Original project: https://github.com/yapfast/yapfast\n"
+                           "Dependency licenses and notices are in the licenses folder.\n")
+        (package / "SOURCE.txt").write_text(source_text,
             encoding="utf-8", newline="\r\n",
         )
         if args.flavour == "discord":
@@ -192,7 +213,7 @@ def main():
             "To retry the GPU after a fallback, run run-yapfast.cmd --renderer gpu.\n\n"
             "Yapfast is free software under the GNU General Public License, version 3\n"
             "or later, in LICENSE.txt. Dependency notices and original licenses are\n"
-            "included; SOURCE.txt says where this build's source code is published.\n",
+            "included; SOURCE.txt identifies this build's matching source code.\n",
             encoding="utf-8",
         )
         (package / "run-yapfast.cmd").write_text(
@@ -209,7 +230,9 @@ def main():
         skia_url = urllib.parse.urlparse(skia_location)
         if skia_url.scheme != "file":
             raise SystemExit("Packaging requires the pinned local Skia archive")
-        skia_archive = Path(urllib.parse.unquote(skia_url.path))
+        # rust-skia reads everything after file:// as a literal file path.
+        # On Windows its working URL is file://C:/..., rather than file:///C:/....
+        skia_archive = Path(skia_location.removeprefix("file://")) if os.name == "nt" else Path(urllib.request.url2pathname(skia_url.path))
         dependencies = dependency_notices(metadata, package, package / "licenses", skia_archive,
                                           Path(os.environ["YAPFAST_SKIA_WINDOWS_SOURCE"]),
                                           Path(os.environ["LK_CUSTOM_WEBRTC"]))
@@ -218,9 +241,9 @@ def main():
             "version": version, "flavour": args.flavour, "target": TARGET,
             "cargo_features": " ".join(flavour["features"]) or "default",
             "rustc": subprocess.check_output(["rustc", "--version"], text=True, timeout=10).strip(),
-            "cargo_xwin": subprocess.check_output(["cargo", "xwin", "--version"], text=True, timeout=10).strip(),
+            "cargo_xwin": "native Windows MSVC" if os.name == "nt" else subprocess.check_output(["cargo", "xwin", "--version"], text=True, timeout=10).strip(),
             "ui_framework": "Slint 1.18.1",
-            "renderer_default": "skia-opengl, falling back to skia-software",
+            "renderer_default": "skia-software",
             "renderer_software": "skia-software",
             "skia_version": "0.153.3",
             "skia_source_revision": "61e7ca4e99062cdd0ab69445d5963fb3365778f6",
@@ -233,6 +256,8 @@ def main():
             "webrtc_tag": "webrtc-51ef663",
             "webrtc_archive_sha256": "0a56a5c91b3b7b4222082b8a09388d16a802cde22d67295beb24c55700755b30",
         }
+        build["git_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=10).strip()
+        build["unpublished_local_build"] = args.local
         if rtc:
             build["homeserver_default"] = "https://matrix.org"
         (package / "BUILD.json").write_text(json.dumps(build, indent=2) + "\n", encoding="utf-8")
