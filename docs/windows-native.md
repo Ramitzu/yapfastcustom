@@ -36,7 +36,7 @@ Updater transaction tests: `py -3.13 scripts/test_update_windows_local.py`.
 ## Prepared inputs
 
 Use Visual Studio 2022 C++ tools with a Windows SDK, Python 3.13, the repository's
-pinned Rust toolchain, LLVM 21.1.7, CMake and Protoc. The script discovers Visual
+pinned Rust toolchain, LLVM 21.1.7, CMake, Protoc and NASM 2.16.03. The script discovers Visual
 Studio and keeps its environment changes in the current build process. Other
 tools and native libraries can stay in the ignored `.local` directory. It does
 not download or install them itself.
@@ -48,6 +48,7 @@ The following environment variables override its local defaults:
 | `LLVM_HOME` | LLVM 21.1.7 installation, including clang-cl, libclang and llvm-rc |
 | `LK_CUSTOM_WEBRTC` | Extracted `webrtc-win-x64-release.zip` from LiveKit tag `webrtc-51ef663` |
 | `PROTOC` | Protobuf compiler executable |
+| `NASM` | NASM 2.16.03 (`nasm-2.16.03-win64.zip`), which assembles x264's and FFmpeg's x86-64 code |
 | `YAPFAST_SKIA_WINDOWS_SOURCE` | Skia's pinned source and third-party dependency notices |
 | `SKIA_BINARIES_URL` | Local, static-CRT Windows Skia archive after the namespace verification |
 | `ISCC` | Portable Inno Setup 7.1.0 command-line compiler |

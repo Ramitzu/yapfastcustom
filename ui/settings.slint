@@ -4,6 +4,7 @@ import { Theme, Middle, Label, Tip, Popup } from "theme.slint";
 import { ActionButton, IconButton, Avatar, SensitivitySlider, VolumeSlider, TextField, StatusText } from "controls.slint";
 import { DiscordLinkPanel } from "discord.slint";
 import { ChannelRow } from "rail.slint";
+import { Soundboard, SoundRow } from "voice.slint";
 
 // Settings: a section's title, a group's heading, a switch with what it does, and
 // a row of exclusive choices with the current one raised.
@@ -434,9 +435,12 @@ export component VoiceSettings inherits VerticalLayout {
     in property <[string]> microphones;
     in property <[string]> speakers;
     in property <[string]> cameras;
-    in property <int> microphone-index;
-    in property <int> speaker-index;
-    in property <int> camera-index;
+    /// The chosen devices, bound both ways: a ComboBox sets its own index
+    /// as it's used, which would undo a one-way binding and leave it
+    /// showing another device once the list changes.
+    in-out property <int> microphone-index;
+    in-out property <int> speaker-index;
+    in-out property <int> camera-index;
     /// Filming to try the camera, and what it films; and why it can't, if
     /// it couldn't start.
     in-out property <bool> camera-testing;
@@ -470,6 +474,30 @@ export component VoiceSettings inherits VerticalLayout {
     in property <string> talk-note;
     /// Discord is linked, so its calls' noise suppression shows.
     in property <bool> discord;
+    /// How loud every call sends the microphone and plays, as sliders'
+    /// percentages from 0% to 200%. Dragging plays each step through
+    /// call-volumes-changed, and letting go saves the last.
+    in-out property <int> microphone-volume: 100;
+    in-out property <int> speaker-volume: 100;
+    /// How loud the Discord soundboard plays, on its slider from 0% to
+    /// 100%, for every client of the account.
+    in-out property <int> soundboard-volume: 100;
+    /// Entrance sounds: the servers to choose one for, "All servers" first,
+    /// the one chosen, its sound's name or empty, and the sounds to choose
+    /// from, which need Nitro.
+    in property <[string]> entrance-servers;
+    in-out property <int> entrance-server;
+    in property <string> entrance-sound;
+    in property <[SoundRow]> entrance-rows;
+    in property <bool> nitro;
+    in property <string> emoji-font;
+    callback soundboard-volume-committed(int);
+    /// The entrance sounds' names and choices are wanted.
+    callback entrance-sounds-wanted;
+    callback entrance-server-chosen(int);
+    /// Sets the chosen server's entrance sound, or takes it away with "".
+    callback choose-entrance-sound(string);
+    callback call-volumes-changed;
     callback select-microphone(int);
     callback select-speaker(int);
     callback select-camera(int);
@@ -479,30 +507,43 @@ export component VoiceSettings inherits VerticalLayout {
     callback record-talk-key(bool);
     spacing: 16px;
     SettingsTitle { text: "Voice & video"; }
+    // Each row's two columns take half the width each, whatever is in them:
+    // a column starts at its least width and stretches from there, so none
+    // has one.
     HorizontalLayout {
         spacing: 16px;
         VerticalLayout {
-            spacing: 8px; horizontal-stretch: 1;
+            spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0;
             SettingsHeading { text: "MICROPHONE"; }
-            ComboBox { model: root.microphones; current-index: root.microphone-index; enabled: root.microphones.length > 0; accessible-label: "Microphone device"; selected => { root.select-microphone(self.current-index); } }
+            ComboBox { model: root.microphones; current-index <=> root.microphone-index; enabled: root.microphones.length > 0; accessible-label: "Microphone device"; selected => { root.select-microphone(self.current-index); } }
+            VolumeSlider {
+                label: "Microphone volume"; value <=> root.microphone-volume;
+                changed => { root.call-volumes-changed(); }
+                committed => { root.preferences-changed(); }
+            }
         }
         VerticalLayout {
-            spacing: 8px; horizontal-stretch: 1;
+            spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0;
             SettingsHeading { text: "SPEAKERS"; }
-            ComboBox { model: root.speakers; current-index: root.speaker-index; enabled: root.speakers.length > 0; accessible-label: "Speaker device"; selected => { root.select-speaker(self.current-index); } }
+            ComboBox { model: root.speakers; current-index <=> root.speaker-index; enabled: root.speakers.length > 0; accessible-label: "Speaker device"; selected => { root.select-speaker(self.current-index); } }
+            VolumeSlider {
+                label: "Speaker volume"; value <=> root.speaker-volume;
+                changed => { root.call-volumes-changed(); }
+                committed => { root.preferences-changed(); }
+            }
         }
     }
     if root.microphones.length == 0 && root.speakers.length == 0: Label { text: "No audio devices found. Connect one, then refresh."; }
     HorizontalLayout {
         spacing: 16px;
         VerticalLayout {
-            spacing: 8px; horizontal-stretch: 1; alignment: start;
+            spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0; alignment: start;
             SettingsHeading { text: "CAMERA"; }
-            ComboBox { model: root.cameras; current-index: root.camera-index; enabled: root.cameras.length > 0; accessible-label: "Camera device"; selected => { root.select-camera(self.current-index); } }
+            ComboBox { model: root.cameras; current-index <=> root.camera-index; enabled: root.cameras.length > 0; accessible-label: "Camera device"; selected => { root.select-camera(self.current-index); } }
             if root.cameras.length == 0: Label { text: "No camera found. Connect one, then refresh."; }
         }
         VerticalLayout {
-            spacing: 8px; horizontal-stretch: 1;
+            spacing: 8px; horizontal-stretch: 1; min-width: 0; preferred-width: 0;
             SettingsHeading { text: "PREVIEW"; }
             Rectangle {
                 height: self.width * 9 / 16; border-radius: 8px; background: #000000; clip: true;
@@ -563,6 +604,61 @@ export component VoiceSettings inherits VerticalLayout {
             chosen => { root.preferences-changed(); }
         }
         Label { text: "Full takes out the most noise, but can cut off giggles and breathy laughs. Medium and Light leave a little of the room's sound in, which can sound more natural, and let a little more noise through."; }
+    }
+    if root.discord: VerticalLayout {
+        spacing: 8px;
+        SettingsHeading { text: "SOUNDBOARD VOLUME"; }
+        VolumeSlider {
+            label: "Soundboard volume"; value <=> root.soundboard-volume; maximum: 100;
+            committed(value) => { root.soundboard-volume-committed(value); }
+        }
+        Label { text: "How loud soundboard sounds play in Discord calls, yours and everyone else's. Discord keeps it for all your devices."; }
+    }
+    if root.discord: VerticalLayout {
+        spacing: 8px;
+        init => { root.entrance-sounds-wanted(); }
+        SettingsHeading { text: "ENTRANCE SOUNDS"; }
+        HorizontalLayout {
+            spacing: 8px;
+            Picker {
+                width: 200px; model: root.entrance-servers; chosen: root.entrance-server;
+                accessible-label: "Entrance sound for";
+                selected => { root.entrance-server = self.current-index; root.entrance-server-chosen(self.current-index); }
+            }
+            Rectangle {
+                horizontal-stretch: 1; min-width: 0; height: 36px; border-radius: 8px; background: Theme.sunken;
+                accessible-role: text; accessible-label: "Entrance sound";
+                accessible-value: root.entrance-sound != "" ? root.entrance-sound : "None";
+                Text {
+                    x: 12px; width: parent.width - 24px; overflow: elide; font-size: 14px;
+                    text: root.entrance-sound != "" ? root.entrance-sound : "None";
+                    color: root.entrance-sound != "" ? Theme.text : Theme.muted;
+                }
+            }
+            choose := ActionButton {
+                text: "Choose"; enabled: root.nitro;
+                clicked => { chooser.show(); }
+            }
+            if root.entrance-sound != "": ActionButton {
+                text: "Remove"; ghost: true;
+                clicked => { root.choose-entrance-sound(""); }
+            }
+        }
+        Label {
+            text: root.nitro ? "Plays to everyone in a voice channel or DM call as you join it, outside stage channels. A server's own comes before the one for all servers."
+                : "Entrance sounds play to everyone as you join a voice channel. They need Nitro.";
+        }
+        chooser := PopupWindow {
+            x: choose.x + choose.width - self.width; y: choose.y + choose.height + 6px;
+            width: board.width; height: board.height;
+            close-policy: PopupClosePolicy.close-on-click-outside;
+            board := Soundboard {
+                title: "Choose an entrance sound"; extras: false; verb: "Choose";
+                rows: root.entrance-rows; emoji-font: root.emoji-font;
+                play(id) => { root.choose-entrance-sound(id); chooser.close(); }
+                close => { chooser.close(); }
+            }
+        }
     }
     if root.discord: SettingsSwitch {
         text: "Take out your room's echo in Discord calls";
@@ -634,7 +730,7 @@ export component VoiceSettings inherits VerticalLayout {
         }
         Label {
             text: root.gate-meter-note != "" ? root.gate-meter-note
-                : "Yapfast sends your voice when it's louder than the handle, and other sounds when they're 18 dB louder still. The bar is your microphone after noise suppression, as Yapfast hears it to decide.";
+                : "Yapfast sends your voice when it's louder than the handle, and other sounds when they're 18 dB louder still. The bar is your microphone after noise suppression and at its volume, as Yapfast hears it to decide.";
         }
     }
 }
@@ -1082,10 +1178,12 @@ export component SoundSettings inherits VerticalLayout {
     }
 }
 
-// Settings: how Yapfast draws its window. Slint picks a renderer once per
-// process, so a change waits for a restart, which this offers.
+// Settings: how Yapfast draws its window and encodes a shared screen. Slint
+// picks a renderer once per process, so a change to that waits for a
+// restart, which this offers; encoding changes from the next stream.
 export component AdvancedSettings inherits VerticalLayout {
     in-out property <bool> gpu-rendering;
+    in-out property <bool> gpu-encoding;
     in property <bool> gpu-running;
     in-out property <bool> close-to-tray;
     in property <bool> tray-available;
@@ -1132,6 +1230,12 @@ export component AdvancedSettings inherits VerticalLayout {
             text: "Restart Yapfast"; icon: @image-url("icons/refresh-cw.svg");
             clicked => { root.restart(); }
         }
+    }
+    SettingsSwitch {
+        text: "Encode streams with the GPU";
+        description: "Screen sharing uses the graphics card's video encoder, which takes almost no processor time and looks better at low bitrates. Off, or without one, Yapfast encodes on the processor.";
+        checked <=> root.gpu-encoding;
+        toggled => { root.preferences-changed(); }
     }
     Label {
         text: "Icons from Solar by 480 Design (CC BY 4.0), many of them adapted, and from Lucide (ISC).";
@@ -1215,6 +1319,9 @@ export component GameActivitySettings inherits VerticalLayout {
     }
 }
 
+/// Someone the Discord account blocked, in Settings.
+export struct BlockedRow { id: string, name: string, username: string, avatar-url: string, initial: string }
+
 // Settings: Discord account and channel behavior.
 export component DiscordSettings inherits VerticalLayout {
     in property <bool> matrix-build;
@@ -1222,7 +1329,13 @@ export component DiscordSettings inherits VerticalLayout {
     in property <bool> sync-discord-reads;
     in property <bool> show-idle;
     in property <bool> hide-blocked;
+    /// Those the account blocked, by name.
+    in property <[BlockedRow]> blocked;
     callback unlink-discord;
+    /// Unblock someone, by user id.
+    callback unblock(string);
+    /// How many of them show; Discord's list shows five more at a time.
+    private property <int> blocked-shown: 5;
     callback hide-blocked-toggled(bool);
     callback show-hidden-channels-toggled(bool);
     callback sync-discord-reads-toggled(bool);
@@ -1260,6 +1373,53 @@ export component DiscordSettings inherits VerticalLayout {
         description: "Leaves them out entirely, rather than showing a line you can open.";
         checked: root.hide-blocked;
         toggled(hide) => { root.hide-blocked-toggled(hide); }
+    }
+    // As Discord's Ignore & Block lists them, only while there are any.
+    if root.blocked.length > 0: VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 12px; padding-top: 8px;
+            Middle {
+                Rectangle {
+                    width: 40px; height: 40px; border-radius: 20px; background: Theme.raised;
+                    Image { source: @image-url("icons/ban.svg"); width: 20px; height: 20px; colorize: Theme.secondary; }
+                }
+            }
+            VerticalLayout {
+                alignment: center; spacing: 2px;
+                Text { text: "Blocked accounts"; color: Theme.text; font-size: 16px; font-weight: 600; }
+                Text { text: root.blocked.length + (root.blocked.length == 1 ? " account" : " accounts"); color: Theme.secondary; font-size: 14px; }
+            }
+        }
+        VerticalLayout {
+            for person[index] in root.blocked: VerticalLayout {
+                if index < root.blocked-shown: HorizontalLayout {
+                    padding-top: 6px; padding-bottom: 6px; spacing: 12px;
+                    Middle { Avatar { size: 40px; initial: person.initial; picture-url: person.avatar-url; } }
+                    Middle {
+                        horizontal-stretch: 1;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: person.name; color: Theme.text; font-size: 16px; font-weight: 600; overflow: elide; }
+                            if person.username != "": Text { text: person.username; color: Theme.secondary; font-size: 14px; overflow: elide; }
+                        }
+                    }
+                    Middle {
+                        ActionButton {
+                            text: "Unblock"; small: true; label: "Unblock " + person.name;
+                            clicked => { root.unblock(person.id); }
+                        }
+                    }
+                }
+            }
+        }
+        if root.blocked.length > root.blocked-shown: HorizontalLayout {
+            alignment: start;
+            ActionButton {
+                text: "See " + (root.blocked.length - root.blocked-shown) + " more"; ghost: true; small: true;
+                clicked => { root.blocked-shown += 5; }
+            }
+        }
     }
 }
 

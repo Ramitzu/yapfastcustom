@@ -18,6 +18,7 @@ $env:PATH=(Join-Path $env:LLVM_HOME 'bin')+';'+(Split-Path $python)+';'+$env:PAT
 $env:CC='clang-cl'; $env:CXX='clang-cl'; $env:LIBCLANG_PATH=Join-Path $env:LLVM_HOME 'bin'
 if(!$env:LK_CUSTOM_WEBRTC){$env:LK_CUSTOM_WEBRTC=(Resolve-Path '.local/tools/webrtc/win-x64-release').Path}
 if(!$env:PROTOC){$env:PROTOC=(Resolve-Path '.local/tools/protoc/bin/protoc.exe').Path}
+if(!$env:NASM){$env:NASM=(Resolve-Path '.local/tools/nasm-2.16.03/nasm.exe').Path}
 if(!$env:YAPFAST_SKIA_WINDOWS_SOURCE){$env:YAPFAST_SKIA_WINDOWS_SOURCE=(Resolve-Path '.local/k').Path}
 if(!$env:SKIA_BINARIES_URL){$env:SKIA_BINARIES_URL='file://'+(Get-Item '.local/windows/skia-static-production/prepared/*.tar.gz').FullName.Replace('\','/')}
 if(!$env:ISCC){$env:ISCC=(Resolve-Path '.local/tools/InnoSetup/ISCC.exe').Path}
