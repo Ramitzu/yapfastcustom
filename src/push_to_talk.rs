@@ -299,25 +299,36 @@ impl Reach {
     }
 }
 
-/// Window events are used only when the desktop has no global listener.
+/// Window events stand in where the desktop has no global listener, and on
+/// Windows for the keys typed into Yapfast itself, which its hook doesn't get.
 pub fn window_event(event: &WindowEvent) {
-    if !FOCUSED.load(Ordering::Relaxed) {
-        return;
-    }
+    let fallback = FOCUSED.load(Ordering::Relaxed);
     match event {
-        WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
+        WindowEvent::KeyboardInput {
+            event,
+            is_synthetic,
+            ..
+        } if !event.repeat && takes_window_key(fallback, *is_synthetic) => {
             if let Some(key) = event.physical_key.to_scancode() {
                 input(key, event.state == ElementState::Pressed);
             }
         }
-        WindowEvent::MouseInput { state, button, .. } => {
+        WindowEvent::MouseInput { state, button, .. } if fallback => {
             if let Some(key) = Keybind::mouse(*button) {
                 input(key.scancode, *state == ElementState::Pressed);
             }
         }
-        WindowEvent::Focused(false) => release(),
+        WindowEvent::Focused(false) if fallback => release(),
         _ => {}
     }
+}
+
+/// Whether a key the window heard goes to the bindings. Windows keeps the
+/// keys typed into a process that takes raw keyboard input, as winit does,
+/// from that process's own hook while its window is in front. The keys
+/// winit makes up when the focus moves are left to the hook.
+fn takes_window_key(fallback: bool, synthetic: bool) -> bool {
+    fallback || (cfg!(windows) && !synthetic)
 }
 
 /// One listener for all enabled shortcuts, independent of the window.
@@ -989,18 +1000,21 @@ mod windows {
     use std::{ptr, sync::mpsc, thread::JoinHandle};
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
-        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{GetCurrentProcessId, GetCurrentThreadId},
+        },
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_RSHIFT,
             },
             WindowsAndMessaging::{
-                CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
-                MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-                UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
-                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-                WM_XBUTTONUP,
+                CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+                HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+                PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+                WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+                WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
             },
         },
     };
@@ -1090,7 +1104,7 @@ mod windows {
         }
     }
     unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code == HC_ACTION as i32 {
+        if code == HC_ACTION as i32 && !yapfast_in_front() {
             // SAFETY: HC_ACTION supplies a KBDLLHOOKSTRUCT for this callback.
             let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
             let scan = scan_code(key);
@@ -1102,6 +1116,17 @@ mod windows {
         }
         // SAFETY: every event continues unmodified to the target application.
         unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+    }
+    /// Yapfast's window has the keys typed while it's in front, and Windows
+    /// doesn't call the hook for them; should it, a key late through the
+    /// window could press a shortcut a second time.
+    fn yapfast_in_front() -> bool {
+        // SAFETY: queries only; Windows writes the owner's process id here.
+        unsafe {
+            let mut process = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+            process == GetCurrentProcessId()
+        }
     }
     fn scan_code(key: &KBDLLHOOKSTRUCT) -> u32 {
         // Virtual-key input from accessibility tools may omit the scan code.
@@ -1157,6 +1182,19 @@ mod windows {
         };
 
         use super::*;
+
+        #[test]
+        fn keys_typed_into_yapfast_reach_its_global_bindings() {
+            use super::super::takes_window_key;
+            // The hook is listening, and Yapfast's window is in front: Windows
+            // keeps those keys from the hook, so the window's own stand in.
+            assert!(takes_window_key(false, false));
+            // winit makes up presses and releases when the focus moves; the
+            // hook already has the real ones.
+            assert!(!takes_window_key(false, true));
+            // Without the hook the window's keys are all there is, as before.
+            assert!(takes_window_key(true, true));
+        }
 
         #[test]
         fn right_shift_hook_events_match_recorded_mute_and_deafen_combinations() {

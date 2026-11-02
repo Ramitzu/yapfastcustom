@@ -503,6 +503,13 @@ on the local stack.
 | X11 | XInput 2's raw key events on the root window, which come whatever window has the focus and leave the key to it | Under Xvfb, with xdotool typing (`x11_hears_the_key_whatever_has_the_focus`) |
 | Windows | A low-level keyboard hook (`WH_KEYBOARD_LL`) on a thread of its own, which sees the key's release, unlike `RegisterHotKey`, and passes every key on | Under Wine 10.0, with `SendInput` typing (`the_hook_hears_the_key_go_down_and_up`); not on real Windows, where Windows may keep keys typed into a program running as administrator, such as some games, from the hook, as Discord warns of its own |
 
+On Windows the hook doesn't hear keys typed into Yapfast itself: Windows
+keeps them from the hook of a process that takes raw keyboard input, as winit
+does, while its window is in front. Its window's key events stand in there,
+and the hook leaves keys alone while a Yapfast window is in front, so none
+counts twice; mouse buttons still reach the hook. Keys winit makes up when the
+focus moves are left out, as the hook has the real ones.
+
 Where none of these works, as on a wlroots desktop such as Sway, which has no
 GlobalShortcuts, the window's own key events stand in, so the key works while
 Yapfast is in front, and settings say so, as Discord's browser client does.
