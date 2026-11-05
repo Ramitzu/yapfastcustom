@@ -151,7 +151,8 @@ the pages your roles let you use, and channel settings with their permissions.
 Make and edit channels and categories, invite people, hand out roles, change
 nicknames, time out, kick and ban. In voice, server mute, deafen and move
 people to another channel. Edit your server profile, and leave. Join a server
-by invite, from the + under your servers or a link in chat. Folders show up as
+by invite, from the + under your servers or a link in chat, and open a
+scheduled event from its link to mark yourself interested. Folders show up as
 they do in Discord.
 
 <p align="center">
@@ -165,6 +166,8 @@ they do in Discord.
   message requests.
 - **Messages** you can send, reply to, edit, react to, pin, forward and attach
   files to, with Markdown, embeds, custom emoji, stickers and spoilers.
+  Discord's own links to servers, channels, messages and profiles open in
+  Yapfast, including one handed to it by the desktop.
 - **Threads**: start one from a message, browse a channel's threads, join or
   leave one, and read it beside its channel.
 - **Search** a whole server with Discord's filters, and browse a channel's pins.
@@ -408,6 +411,17 @@ nix develop path:./nix#windows --command scripts/build-windows
 # Format, lint and test everything
 scripts/check --fast
 ```
+
+### Without Nix
+
+On Linux, `cargo run --locked` works without Nix too, with rustup, which
+installs Rust 1.97.1 from `rust-toolchain.toml`, and the tools and libraries
+the Arch package builds with, in `packaging/arch/PKGBUILD`. Cargo downloads
+the same libwebrtc and Skia archives the Nix shell pins, except that the
+Nix shell renames one libjpeg table in Skia's (`nix/prepare-skia-native.py`).
+Without that, libwebrtc and Skia both define `jpeg_natural_order`, so
+`build.rs` links such a build with `--allow-multiple-definition`; the two
+tables are the same.
 
 | Read this | For |
 | --- | --- |

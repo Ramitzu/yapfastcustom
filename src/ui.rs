@@ -16,8 +16,8 @@ use yapfast_core::{
     application::{
         Action, AddFriend, AppState, Application, BAN_HISTORY, ChannelAsk, ChannelInput,
         ClearAfter, Compose, DmScreen, Effect, INVITE_AGES, INVITE_USES, ListedCategory,
-        MenuChoice, Navigation, NewDm, PersonAsk, ProfileText, ProfileView, Relation, RoleInput,
-        Search, TIMEOUT_TIMES,
+        MenuChoice, Navigation, NewDm, PersonAsk, Place, ProfileText, ProfileView, Relation,
+        RoleInput, Search, TIMEOUT_TIMES,
     },
     backend::Backend,
     chat::{
@@ -66,7 +66,7 @@ use messages::*;
 pub(crate) use pictures::picture as slint_image;
 use pictures::*;
 use profile::*;
-use refresh::{Reach, SidebarShown};
+use refresh::{Reach, SidebarShown, SwitcherShown};
 use tiles::{Focus, Pip, Stage, Tiles};
 use yapfast_ui::*;
 
@@ -92,13 +92,19 @@ pub fn run(
     renderer: Option<graphics::Renderer>,
     gpu_failure: Option<String>,
     background: bool,
+    open_link: Option<String>,
 ) -> Result<Exit> {
     let (plan, placement, system_title_bar, mut instance) = {
         let mut layout = Layout::read(&root);
         let instance = if preview {
             crate::instance::Instance::default()
         } else {
-            match crate::instance::claim(&root, !layout.multiple_windows, background) {
+            match crate::instance::claim(
+                &root,
+                !layout.multiple_windows,
+                background,
+                open_link.clone(),
+            ) {
                 crate::instance::Start::Run(instance) => instance,
                 crate::instance::Start::Handed => return Ok(Exit::Closed),
             }
@@ -147,7 +153,8 @@ pub fn run(
     };
     // Started at sign-in, Yapfast goes to the tray with the saved session.
     // Without one there's nothing to do there but sign in, which needs the window.
-    let hidden = background && !preview && yapfast_core::chat::can_restore(&root);
+    let hidden =
+        background && open_link.is_none() && !preview && yapfast_core::chat::can_restore(&root);
     // Before the window maps, as the desktop looks up its icon then.
     #[cfg(target_os = "linux")]
     if !preview {
@@ -166,6 +173,10 @@ pub fn run(
     }
     if !preview {
         AUTOSTART.set(autostart::SUPPORTED);
+        PROTOCOL.set(cfg!(feature = "discord") && crate::protocol::SUPPORTED);
+        if PROTOCOL.get() {
+            crate::protocol::refresh(&root);
+        }
         autostart::refresh();
     }
     prepare(&window);
@@ -174,6 +185,10 @@ pub fn run(
     watch_window(&window, &adapter);
     adapter.borrow_mut().watch_away();
     adapter.borrow_mut().watch_talk_key(&window);
+    adapter.borrow().show_protocol(&window);
+    if !preview {
+        adapter.borrow_mut().pending_link = open_link;
+    }
     adapter.borrow_mut().refresh(&window);
     if preview {
         adapter.borrow_mut().action(&window, Action::Preview);
@@ -207,8 +222,8 @@ pub fn run(
     if hidden {
         shell.start_in_tray();
     }
-    instance.listen(|token| {
-        let _ = slint::invoke_from_event_loop(move || shell::launched(token));
+    instance.listen(|launch| {
+        let _ = slint::invoke_from_event_loop(move || shell::launched(launch));
     });
     tracing::info!(renderer, hidden, "starting the Slint desktop window");
     let _control = test_control().map(|path| control(path, shell.clone()));
@@ -279,9 +294,26 @@ const ZOOM_NOTE: Duration = Duration::from_millis(1200);
 
 /// Follows the native window's focus, for notifications, zooms the window
 /// with Ctrl and +, - and 0 or the scroll wheel, keeping the level in the
-/// layout, and takes files dropped on it.
+/// layout, opens the quick switcher with Ctrl+K, and takes files dropped on
+/// it.
 fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
-    use slint::winit_030::{EventResult, winit::event::WindowEvent};
+    use slint::winit_030::{
+        EventResult,
+        winit::{
+            event::{ElementState, KeyEvent, WindowEvent},
+            keyboard::{Key, KeyCode, PhysicalKey},
+        },
+    };
+    /// The K key: the letter K in the keyboard's layout, or in a layout
+    /// without Latin letters, the key in its place.
+    fn is_k(key: &KeyEvent) -> bool {
+        match &key.logical_key {
+            Key::Character(text) if text.chars().all(|letter| letter.is_ascii_alphabetic()) => {
+                text.eq_ignore_ascii_case("k")
+            }
+            _ => key.physical_key == PhysicalKey::Code(KeyCode::KeyK),
+        }
+    }
     let saved = zoom::saved(adapter.borrow().layout.zoom);
     let adapter = Rc::downgrade(adapter);
     let (to, weak) = (adapter.clone(), window.as_weak());
@@ -451,6 +483,31 @@ fn watch_window(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
                     return EventResult::PreventDefault;
                 }
                 crate::push_to_talk::window_event(event);
+                // Ctrl+K opens the quick switcher, or closes it, wherever the
+                // focus is, as in Discord; not over the settings or a link
+                // that asks before it opens, which the window keeps. Those
+                // the application keeps, it checks itself.
+                if let WindowEvent::KeyboardInput { event: key, .. } = event
+                    && key.state == ElementState::Pressed
+                    && keys.control_only()
+                    && is_k(key)
+                    && let Some(window) = weak.upgrade()
+                    && window.get_workspace()
+                    && !window.get_settings_open()
+                    && window.get_leaving_link().is_empty()
+                {
+                    if !key.repeat {
+                        let (adapter, weak) = (adapter.clone(), weak.clone());
+                        slint::Timer::single_shot(Duration::ZERO, move || {
+                            if let (Some(adapter), Some(window)) =
+                                (adapter.upgrade(), weak.upgrade())
+                            {
+                                adapter.borrow_mut().action(&window, Action::ToggleSwitcher);
+                            }
+                        });
+                    }
+                    return EventResult::PreventDefault;
+                }
                 let step = match keys.event(event) {
                     zoom::Outcome::Pass => return EventResult::Propagate,
                     zoom::Outcome::Taken => return EventResult::PreventDefault,
@@ -528,6 +585,9 @@ thread_local! {
     static FOCUSED: Cell<bool> = const { Cell::new(false) };
     /// Settings offer starting at sign-in: the platform can, and this isn't the preview.
     static AUTOSTART: Cell<bool> = const { Cell::new(false) };
+    /// Settings offer claiming Discord's protocol links: the platform
+    /// can, this build speaks Discord, and this isn't the preview.
+    static PROTOCOL: Cell<bool> = const { Cell::new(false) };
     /// When animations play, as the settings say.
     static ANIMATE: Cell<Animate> = const { Cell::new(Animate::Focused) };
     /// Opens a conversation from a clicked notification, in the current window.
@@ -842,6 +902,8 @@ struct Layout {
     sidebar_width: Option<f32>,
     /// The width of a Discord thread shown beside its channel.
     aside_width: Option<f32>,
+    /// The GIF picker's width, as its left edge last dragged it wider.
+    gif_picker_width: Option<f32>,
     /// The member list shows until someone closes it.
     members_hidden: bool,
     /// So does the profile beside a one-to-one DM.
@@ -1124,6 +1186,9 @@ impl Layout {
         if let Some(width) = self.aside_width {
             window.set_aside_width(width);
         }
+        if let Some(width) = self.gif_picker_width {
+            window.set_gif_picker_width(width);
+        }
         window.set_member_list(!self.members_hidden);
         window.set_profile_panel(!self.profile_panel_hidden);
         window.set_twelve_hour_clock(self.twelve_hour_clock);
@@ -1291,7 +1356,8 @@ struct Models {
     /// The picker's sidebar, built with the grid it jumps through.
     emoji_sections: Rc<VecModel<EmojiSection>>,
     emoji_suggestions: Rc<VecModel<EmojiCell>>,
-    forward_targets: Rc<VecModel<ForwardRow>>,
+    forward_targets: Rc<VecModel<PlaceRow>>,
+    switcher_places: Rc<VecModel<PlaceRow>>,
     participants: Rc<VecModel<PersonRow>>,
     /// The GIF picker's tiles.
     gif_tiles: Rc<VecModel<GifTile>>,
@@ -1357,6 +1423,7 @@ impl Models {
         window.set_emoji_sections(ModelRc::from(self.emoji_sections.clone()));
         window.set_emoji_suggestions(ModelRc::from(self.emoji_suggestions.clone()));
         window.set_forward_targets(ModelRc::from(self.forward_targets.clone()));
+        window.set_switcher_places(ModelRc::from(self.switcher_places.clone()));
         window.set_participants(ModelRc::from(self.participants.clone()));
         window.set_gif_tiles(ModelRc::from(self.gif_tiles.clone()));
         window.set_share_viewers(ModelRc::from(self.share_viewers.clone()));
@@ -1470,6 +1537,8 @@ struct Adapter {
     aside_restyle: bool,
     /// What the sidebar showed last, so it's built again only once that changes.
     sidebar: Option<SidebarShown>,
+    /// What the quick switcher listed last, while it's open.
+    switcher: Option<SwitcherShown>,
     /// The room ids of the rows a Discord server's channel list drags and
     /// drops, by their places; see RoomRow.
     places: Vec<String>,
@@ -1601,6 +1670,8 @@ struct Adapter {
     link_code: Option<(String, slint::Image)>,
     /// What the GIF picker's grid shows.
     gifs: gifs::Shown,
+    /// A Discord link handed to this start before Discord is online.
+    pending_link: Option<String>,
 }
 
 impl Adapter {
@@ -1715,6 +1786,7 @@ impl Adapter {
                 messages: Arc::new(Vec::new()),
                 rows: Vec::new(),
                 sidebar: None,
+                switcher: None,
                 places: Vec::new(),
                 arranging: None,
                 rail_call: None,
@@ -1778,6 +1850,7 @@ impl Adapter {
                 #[cfg(feature = "discord")]
                 link_code: None,
                 gifs: gifs::Shown::default(),
+                pending_link: None,
             })
         }))
     }
@@ -1847,11 +1920,20 @@ impl Adapter {
         self.watch_talk_key(window);
     }
 
+    /// Shows whether Discord protocol links open here, as the desktop
+    /// has it rather than as a setting remembers it.
+    fn show_protocol(&self, window: &YapfastWindow) {
+        let offered = PROTOCOL.get();
+        window.set_discord_links_available(offered);
+        window.set_discord_links(offered && crate::protocol::discord_enabled(&self.root));
+    }
+
     /// Present the existing models and state in a new window.
     fn attach(&mut self, window: &YapfastWindow) {
         self.models.attach(window);
         self.layout.apply(window);
         self.watch_talk_key(window);
+        self.show_protocol(window);
         // The theme being edited goes unsaved with the old window, and rows
         // may carry its mention colour; the refresh after attaching builds
         // them again.
@@ -2054,7 +2136,10 @@ impl Adapter {
                             // Without a window, a call still rings, and the tray shows
                             // what's unread and offers Disconnect in a call.
                             match window {
-                                Some(window) => adapter.show(&window, reach),
+                                Some(window) => {
+                                    adapter.show(&window, reach);
+                                    adapter.open_pending_link(&window);
+                                }
                                 None => adapter.ring(),
                             }
                             adapter.show_tray();
@@ -2251,6 +2336,27 @@ impl Adapter {
         );
     }
 
+    /// Opens a Discord link handed to this start once Discord is online
+    /// and no dialog is open. Any app or web page can hand Yapfast a
+    /// link, so one never takes an open dialog's place: an Authorize or
+    /// Join click meant for what the dialog showed would otherwise land
+    /// on what the link opened instead. The opening is scheduled, as its
+    /// callback borrows this adapter.
+    fn open_pending_link(&mut self, window: &YapfastWindow) {
+        if !self.app.state.discord_online || self.app.state.dialog_open() {
+            return;
+        }
+        let Some(link) = self.pending_link.take() else {
+            return;
+        };
+        let window = window.as_weak();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(window) = window.upgrade() {
+                window.invoke_open_link(link.into());
+            }
+        });
+    }
+
     fn action(&mut self, window: &YapfastWindow, action: Action) {
         // A keystroke in the composer changes only the composer, and one in
         // the profile editor only the editor; the rest of the window
@@ -2291,6 +2397,8 @@ impl Adapter {
         } else {
             self.refresh(window);
         }
+        // A handed link may have waited for the dialog this closed.
+        self.open_pending_link(window);
     }
 
     /// Applies a backend event; the caller shows what it can have changed after.
@@ -2558,6 +2666,43 @@ fn device_rows(
         .and_then(|index| i32::try_from(index).ok())
         .unwrap_or(-1);
     (rows, index)
+}
+
+/// Repaints the popup on top and the shadow around it, telling Slint they're
+/// dirty: it repaints the regions it is told of otherwise, which a popup's
+/// contents moving or resizing leaves short of the shadow they draw outside
+/// it. A popup in a window of its own repaints the window whole.
+fn repaint_popup(window: &YapfastWindow) {
+    use i_slint_core::lengths::{LogicalPoint, LogicalRect, LogicalSize};
+    use i_slint_core::window::{PopupWindowLocation, WindowInner};
+    /// How far a popup's shadow reaches past it: its 24px blur and 8px drop.
+    const SHADOW: f32 = 32.;
+    let native = window.window();
+    let inner = WindowInner::from_pub(native);
+    let size = native.size().to_logical(native.scale_factor());
+    let whole = LogicalRect::new(
+        LogicalPoint::new(0., 0.),
+        LogicalSize::new(size.width, size.height),
+    );
+    let dirty = inner
+        .active_popups()
+        .last()
+        .and_then(|popup| match &popup.location {
+            PopupWindowLocation::ChildWindow(place) => {
+                let geometry = i_slint_core::item_tree::ItemTreeRc::borrow_pin(&popup.component)
+                    .as_ref()
+                    .item_geometry(0);
+                Some(LogicalRect::new(*place, geometry.size).inflate(SHADOW, SHADOW))
+            }
+            PopupWindowLocation::TopLevel(_) => None,
+        })
+        .and_then(|popup| popup.intersection(&whole))
+        .unwrap_or(whole);
+    inner
+        .window_adapter()
+        .renderer()
+        .mark_dirty_region(i_slint_core::partial_renderer::DirtyRegion::from(dirty));
+    native.request_redraw();
 }
 
 fn update_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
