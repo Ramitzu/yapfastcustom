@@ -548,6 +548,7 @@ fn show_emoji(adapter: &Rc<RefCell<Adapter>>, window: &YapfastWindow, query: &st
 }
 
 pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
+    super::app_commands::bind(window, adapter);
     super::games::bind(window, adapter);
     super::gifs::bind(window, adapter);
     super::stickers::bind(window, adapter);
@@ -619,6 +620,9 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     let weak = window.as_weak();
     window
         .global::<PictureStore>()
+        .on_slot(|url| picture_slot(url.as_str()) as i32);
+    window
+        .global::<PictureStore>()
         .on_picture(|url, _revision| avatar_picture(url.as_str()));
     // An animated emoji's frame, by the name the picker knows it by; a still
     // one has none and keeps its picture.
@@ -639,6 +643,9 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     window
         .global::<PictureStore>()
         .on_plays(|url, _revision| picture_plays(url.as_str()));
+    window
+        .global::<ActivityClock>()
+        .on_lasted(super::profile::activity_lasted);
     window.global::<PictureStore>().on_request(move |url| {
         if url.is_empty() {
             return;
@@ -766,6 +773,126 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         }};
     }
     bind!(on_explore_preview, Action::Preview);
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_use_button(move |item, custom_id| {
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().action(
+                    &window,
+                    Action::UseButton {
+                        item: item.to_string(),
+                        custom_id: custom_id.to_string(),
+                    },
+                );
+            }
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_open_select(move |item, custom_id| {
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().action(
+                    &window,
+                    Action::OpenSelect {
+                        item: item.to_string(),
+                        custom_id: custom_id.to_string(),
+                    },
+                );
+            }
+        });
+    }
+    bind!(on_bot_select_close, Action::CloseSelect);
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_bot_select_search(move |query| {
+            if let Some(window) = weak.upgrade() {
+                state
+                    .borrow_mut()
+                    .action(&window, Action::SearchSelect(query.to_string()));
+            }
+        });
+    }
+    bind!(on_bot_modal_submit, Action::SubmitModal);
+    // A form's file upload takes files from the same dialog as the
+    // composer's.
+    {
+        let state = adapter.clone();
+        window.on_bot_modal_choose_files(move |index| {
+            let index = index.max(0) as usize;
+            let weak = Rc::downgrade(&state);
+            state.borrow_mut().dialog(async move {
+                let files = rfd::AsyncFileDialog::new()
+                    .set_title("Choose files")
+                    .pick_files()
+                    .await;
+                if let (Some(files), Some(adapter)) = (files, weak.upgrade()) {
+                    let window = adapter.borrow().window.upgrade();
+                    if let Some(window) = window {
+                        let files = files.iter().map(|file| file.path().to_owned()).collect();
+                        adapter
+                            .borrow_mut()
+                            .action(&window, Action::AddModalFiles { index, files });
+                    }
+                }
+            });
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_bot_modal_remove_file(move |index, file| {
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().action(
+                    &window,
+                    Action::RemoveModalFile {
+                        index: index.max(0) as usize,
+                        file: file.max(0) as usize,
+                    },
+                );
+            }
+        });
+    }
+    bind!(on_bot_modal_close, Action::CloseModal);
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_bot_modal_open_select(move |index| {
+            if let Some(window) = weak.upgrade() {
+                state
+                    .borrow_mut()
+                    .action(&window, Action::OpenModalSelect(index as usize));
+            }
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_bot_select_toggle(move |index| {
+            if let Some(window) = weak.upgrade() {
+                state
+                    .borrow_mut()
+                    .action(&window, Action::ToggleSelect(index as usize));
+            }
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_bot_modal_field_edited(move |index, value| {
+            if let Some(window) = weak.upgrade() {
+                state.borrow_mut().action(
+                    &window,
+                    Action::SetModalField {
+                        index: index as usize,
+                        value: value.to_string(),
+                    },
+                );
+            }
+        });
+    }
     bind!(on_restore, Action::Restore);
     bind!(on_logout, Action::Logout);
     bind!(on_refresh_trust, Action::RefreshTrust);
@@ -892,6 +1019,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 Action::ChangeRelationship {
                     user: user.to_string(),
                     change: yapfast_core::chat::RelationshipChange::Unblock,
+                    location: "ContextMenu",
                 },
             );
         }
@@ -1255,6 +1383,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                             Action::AskPerson {
                                 user,
                                 ask: yapfast_core::application::PersonAsk::Note,
+                                location: "ContextMenu",
                             },
                         );
                     }
@@ -1799,6 +1928,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         }
     });
     let state = adapter.clone();
+    window.on_members_resized(move |width| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.members_width = (width > 0.).then_some(width);
+        adapter.layout.write(&adapter.root);
+    });
+    let state = adapter.clone();
     window.on_sidebar_resized(move |width| {
         let mut adapter = state.borrow_mut();
         adapter.layout.sidebar_width = Some(width);
@@ -2125,6 +2260,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         yapfast_core::noise::set_strength(layout.noise_strength);
         layout.reduce_room_echo = window.get_dereverb();
         yapfast_core::noise::set_dereverb(layout.reduce_room_echo);
+        layout.windows_microphone_effects = window.get_windows_effects();
+        yapfast_core::set_windows_effects(layout.windows_microphone_effects);
         layout.input_sensitivity = Some(window.get_sensitivity());
         yapfast_core::noise::set_sensitivity(layout.sensitivity() as f32);
         layout.input_mode = chosen(&INPUT_MODES, window.get_input_mode());
@@ -2747,6 +2884,43 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         state.borrow_mut().arranging = None;
         window.set_room_arranging(0);
     });
+    // Dragging someone from a voice channel onto another, which moves them
+    // as their menu's Move to does; see RoomList.
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_start_moving_person(move |place, user| {
+        let Some(window) = weak.upgrade() else {
+            return false;
+        };
+        let mut adapter = state.borrow_mut();
+        if adapter.arranging.is_some() {
+            return false;
+        }
+        adapter.moving_person = Some((place.into(), user.into()));
+        adapter.show_moving_person(&window);
+        adapter.moving_person.is_some()
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_move_person(move |to| {
+        let Some(window) = weak.upgrade() else { return };
+        let mut adapter = state.borrow_mut();
+        let action = adapter
+            .moving_person
+            .as_ref()
+            .and_then(|(place, user)| adapter.app.move_to(place, user, &to));
+        adapter.stop_moving_person(&window);
+        if let Some(action) = action {
+            adapter.action(&window, action);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_stop_moving_person(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().stop_moving_person(&window);
+        }
+    });
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_answer_move_sync(move |sync| {
@@ -3205,6 +3379,54 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 .action(&window, Action::Video(VideoCommand::Volume(volume)));
         }
     });
+    // A voice message's card plays, pauses and moves it, and sets how fast
+    // and loud voice messages play.
+    let voice = window.global::<VoicePlayer>();
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    voice.on_toggle(move |item| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::ToggleVoiceMessage(item.into()));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    voice.on_cycle_speed(move || {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::CycleVoiceMessageSpeed);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    voice.on_change_volume(move |volume| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::VoiceMessageVolume(volume));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    voice.on_mute(move |muted| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::MuteVoiceMessages(muted));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    voice.on_seek(move |item, fraction| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::MoveVoiceMessage(item.into(), fraction));
+        }
+    });
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_join_unmuted(move || {
@@ -3588,7 +3810,11 @@ fn composer_caret(
             adapter.action(window, Action::LoadPictures(wanted));
         }
     }
-    let found = offset.and_then(|offset| mention::query(text, offset));
+    // An app command's option offers its own people, roles and channels.
+    let commanding = !aside && adapter.app.state.command_draft().is_some();
+    let found = offset
+        .filter(|_| !commanding)
+        .and_then(|offset| mention::query(text, offset));
     if found.is_none() {
         adapter.mention_dismissed = None;
     }
