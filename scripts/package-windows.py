@@ -247,7 +247,7 @@ def main():
             "renderer_software": "skia-software",
             "skia_version": "0.157.0",
             "skia_source_revision": "6a8fe80eadfac737c12e64229a1b9530bc78f3d1",
-            "skia_source_archive_sha256": "8401d0de878582a03abc1029bb62330aea58cda89904ae6ab187302e6d48ba5d",
+            "skia_source_archive_sha256": "dad0161d334409990f6f4409d1a26c1b0389e1668b79c0e175aecef651fd346d",
             "skia_runtime": "MT_StaticRelease",
             "skia_archive_prepared_sha256": digest(skia_archive),
             "cargo_lock_sha256": digest(ROOT / "Cargo.lock"),

@@ -19,8 +19,9 @@ $env:CC='clang-cl'; $env:CXX='clang-cl'; $env:LIBCLANG_PATH=Join-Path $env:LLVM_
 if(!$env:LK_CUSTOM_WEBRTC){$env:LK_CUSTOM_WEBRTC=(Resolve-Path '.local/tools/webrtc/win-x64-release').Path}
 if(!$env:PROTOC){$env:PROTOC=(Resolve-Path '.local/tools/protoc/bin/protoc.exe').Path}
 if(!$env:NASM){$env:NASM=(Resolve-Path '.local/tools/nasm-2.16.03/nasm.exe').Path}
-if(!$env:YAPFAST_SKIA_WINDOWS_SOURCE){$env:YAPFAST_SKIA_WINDOWS_SOURCE=(Resolve-Path '.local/k').Path}
-if(!$env:SKIA_BINARIES_URL){$env:SKIA_BINARIES_URL='file://'+(Get-Item '.local/windows/skia-static-production/prepared/*.tar.gz').FullName.Replace('\','/')}
+# Prepared by scripts/prepare-windows-skia.py; see docs/windows-native.md.
+if(!$env:YAPFAST_SKIA_WINDOWS_SOURCE){$env:YAPFAST_SKIA_WINDOWS_SOURCE=(Resolve-Path '.local/windows/skia/source/tree').Path}
+if(!$env:SKIA_BINARIES_URL){$env:SKIA_BINARIES_URL='file://'+(Get-Item '.local/windows/skia/prepared/*.tar.gz').FullName.Replace('\','/')}
 if(!$env:ISCC){$env:ISCC=(Resolve-Path '.local/tools/InnoSetup/ISCC.exe').Path}
 $sourceRoot=$PWD.Path
 $cargoRoot=if($env:CARGO_HOME){$env:CARGO_HOME}else{Join-Path $env:USERPROFILE '.cargo'}

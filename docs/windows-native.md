@@ -53,13 +53,26 @@ The following environment variables override its local defaults:
 | `SKIA_BINARIES_URL` | Local, static-CRT Windows Skia archive after the namespace verification |
 | `ISCC` | Portable Inno Setup 7.1.0 command-line compiler |
 
-Use the same Skia revision, features and static `/MT` runtime as the original
-[preparation script](../nix/prepare-windows-skia.py), with its
-[namespace verifier](../nix/prepare-skia-native.py). The native builder is
-`nix/skia-windows-builder`; it uses the same pinned `skia-bindings`. A short
-source path may be needed because native build tools still encounter Windows
-path-length limits. Do not disable the archive verifier or replace the static
-archive with a runtime-incompatible download.
+Prepare Skia with the original native
+[preparation script](../scripts/prepare-windows-skia.py), which builds the
+pinned revision, features and static `/MT` runtime and runs the
+[namespace verifier](../nix/prepare-skia-native.py). The build script takes its
+archive from `.local/windows/skia/prepared` and the notices from
+`.local/windows/skia/source/tree`. Run it from a shell whose `CFLAGS` and
+`CXXFLAGS` map the home and checkout folders, in both slash forms, as the build
+script's own flags do, so the wrapper's asserts don't name them:
+
+```powershell
+$env:PATH="$PWD\.local\tools\clang+llvm-21.1.7-x86_64-pc-windows-msvc\bin;$env:PATH"
+$h=$env:USERPROFILE; $s=$PWD.Path
+$env:CFLAGS="/clang:-ffile-prefix-map=$($h.Replace('\','/'))=/home /clang:-ffile-prefix-map=$h=/home /clang:-ffile-prefix-map=$($s.Replace('\','/'))=/yapfast /clang:-ffile-prefix-map=$s=/yapfast"
+$env:CXXFLAGS=$env:CFLAGS
+py -3.13 scripts/prepare-windows-skia.py --jobs 8
+```
+
+A later Skia version needs this again before building. Do not disable the
+archive verifier or replace the static archive with a runtime-incompatible
+download.
 
 rust-skia currently reads the part after `file://` literally: on Windows use
 `file://C:/path/to/archive.tar.gz`. The native packaging code accepts this form.
