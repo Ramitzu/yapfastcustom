@@ -13,11 +13,18 @@ mod custom_emoji;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 mod desktop_entry;
 #[cfg(feature = "desktop")]
+mod discord_emoji_names;
+#[cfg(feature = "desktop")]
 mod drop;
 #[cfg(feature = "desktop")]
 mod emoji;
 #[cfg(feature = "desktop")]
 mod emoji_font;
+#[cfg(feature = "desktop")]
+mod emoji_font_tables;
+#[cfg(feature = "desktop")]
+#[cfg(feature = "desktop")]
+mod emoji_text;
 #[cfg(feature = "desktop")]
 mod graphics;
 #[cfg(feature = "desktop")]
@@ -34,6 +41,8 @@ mod protocol;
 mod push_to_talk;
 #[cfg(feature = "desktop")]
 mod tray;
+#[cfg(feature = "desktop")]
+mod twemoji;
 #[cfg(feature = "desktop")]
 mod ui;
 #[cfg(feature = "desktop")]

@@ -94,6 +94,9 @@ pub fn command(
     let Some(command) = super::expressions::command(command, discord, events) else {
         return;
     };
+    let Some(command) = super::stickers::command(command, discord, events) else {
+        return;
+    };
     let Some(command) = super::ownership::command(command, discord, events) else {
         return;
     };
@@ -170,6 +173,13 @@ pub fn command(
             discord.view(&channel.guild, Some(&channel.channel));
             if !channel.synced {
                 channel.refresh(discord, done);
+            }
+            if channel.latest_due(discord) {
+                let _ = events.send(Event::HistoryLoaded {
+                    room: room.clone(),
+                    direction: Direction::Kept,
+                    history: channel.history(),
+                });
             }
             if channel.loaded {
                 publish(&mut channel, discord, done, events);
@@ -322,7 +332,11 @@ pub fn command(
                 if !channel.around(discord, done, order) {
                     let _ = events.send(Event::HistoryLoaded {
                         room,
-                        direction: Direction::Around,
+                        direction: if channel.latest_due(discord) {
+                            Direction::Kept
+                        } else {
+                            Direction::Around
+                        },
                         history: channel.history(),
                     });
                     publish(channel, discord, done, events);
@@ -416,6 +430,7 @@ pub fn finished(
 ) {
     let room = match &finished {
         Done::History { room, .. }
+        | Done::Original { room, .. }
         | Done::Sent { room, .. }
         | Done::Edited { room, .. }
         | Done::Deleted { room, .. }
@@ -575,6 +590,10 @@ pub fn finished(
                 });
             }
         },
+        (Done::Original { id, result, .. }, Some(channel)) => {
+            channel.original(&id, result);
+            changed = true;
+        }
         (Done::Picture { url, picture, .. }, Some(channel)) => {
             channel.picture(url, picture);
             changed = true;
@@ -617,6 +636,15 @@ pub fn live(
     done: &UnboundedSender<Done>,
     events: &UnboundedSender<Event>,
 ) {
+    if let Ok(Live::ActivityFeedStale { refresh_after_ms }) = &event {
+        let wait = discord.activity_feed_stale_wait(*refresh_after_ms);
+        let events = events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = events.send(Event::ActivityFeedDue);
+        });
+        return;
+    }
     if let Ok(Live::FavoriteGifs(favorites)) = &event {
         let _ = events.send(Event::FavoriteGifs(Ok(gifs::favorites(favorites))));
         tokio::spawn(yapfast_discord::service::keep_favorite_gifs(
@@ -679,6 +707,10 @@ pub fn live(
         let _ = events.send(Event::PlacesUsed(Ok(places)));
         return;
     }
+    if let Ok(Live::Emojis(emojis)) = &event {
+        let _ = events.send(Event::DiscordEmojis(account::emojis(emojis.clone())));
+        return;
+    }
     if let Ok(Live::Notify { guild, message }) = &event {
         let _ = events.send(Event::Notify(notification(
             discord,
@@ -739,7 +771,11 @@ pub fn live(
     // The thread beside the open channel follows as it does.
     if let Some(aside) = channels.aside.as_mut() {
         match &event {
-            Ok(Live::Members { .. }) => {}
+            Ok(Live::Members { .. }) => {
+                if aside.names_changed(discord) {
+                    publish(aside, discord, done, events);
+                }
+            }
             Ok(event) => {
                 if aside.live(event) {
                     publish(aside, discord, done, events);
@@ -761,6 +797,11 @@ pub fn live(
                     room: channel.room.clone(),
                     members: Ok(members.into_iter().map(chat_member).collect()),
                 });
+            }
+            // The list taught Names its members' roles and nicknames, which
+            // the messages show: their authors' colours follow.
+            if channel.names_changed(discord) {
+                publish(channel, discord, done, events);
             }
         }
         Ok(event) => {

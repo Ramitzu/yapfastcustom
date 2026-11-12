@@ -22,10 +22,19 @@ messages only to subscribers. Yapfast sends, replies, edits, deletes, reacts
 and sends files through Discord's cloud uploads. Mentions and timestamps show
 as text, custom emoji and stickers as pictures, every attachment shows, images
 with previews scaled by Discord's media proxy, and channels the account can't
-send in are read-only. Bots and webhooks have a BOT tag after their name. An
+send in are read-only. Reacting follows Add Reactions instead, as in Discord's
+client: a channel the account can't send in, such as an announcement channel,
+still takes reactions, and without Add Reactions it can add to a reaction
+already on a message or take its own back. A timeout, or an archived thread
+it couldn't open again, takes reacting away. A click on a reaction waits for
+the one before it on the same reaction to reach Discord, and the account's own
+reaction counts once however its events arrive, so clicking fast can't push a
+count past the real one. Bots and webhooks have an APP tag after their name. An
 author's name takes their highest coloured role's colour, once their roles are
 known: live messages carry them, and for history Yapfast asks Discord for the
-authors' member profiles.
+authors' member profiles. A profile that's opened and a member list that
+arrives teach them too, and the open channel and the thread beside it
+re-render with the colours.
 
 Yapfast keeps the open channel's messages in memory, and those of the 40
 channels open before it, so going back to one shows it at once. A closed
@@ -93,7 +102,9 @@ An unread channel that shows nothing yet, neither kept in memory nor on
 disk, asks for the 50 around the last read one together with the newest 50,
 so it opens at the divider after one round trip rather than two. When the
 messages kept on disk reach back to the last read one, they're what shows
-around it, and only the newest page is asked for. A page around it with
+around it, at once, and only the newest page is asked for. The divider waits
+for that page, which may bring newer messages, and until then nothing reads
+the channel; offline, it goes in from what's kept. A page around it with
 fewer than half a page from it on reaches the newest message, as Discord's
 client takes it, so it shows as the newest rather than as a window.
 The open text channel lists its members on the right as Discord's sidebar
@@ -153,9 +164,11 @@ Yapfast starts from Discord as it last saw it, kept in the data directory by
 
 The files are readable only by the user and aren't encrypted. Each names its
 login by a SHA-256 hash of the token, so another linked account starts empty,
-and unlinking deletes them all. While Discord is unreachable, an open channel
-shows what was saved, waits, and loads once Yapfast is back, rather than showing
-an error.
+and unlinking deletes them all. A file is written beside its own and then
+swapped in; when its folder is gone, as when a cleaner deletes the data folder
+while Yapfast runs, the write makes the folder again. While Discord is
+unreachable, an open channel shows what was saved, waits, and loads once
+Yapfast is back, rather than showing an error.
 
 - Discord servers appear in the server rail with a Discord badge, and Discord
   DMs appear in the DM list with the same badge. A build without Matrix leaves
@@ -227,7 +240,9 @@ an error.
   beside the text otherwise. A video the media proxy has (`video.proxy_url`)
   plays in place, as an attached one does, under the card's thumbnail as its
   poster, whatever the card's type: vxtwitter's posts come as `rich` cards
-  with one. Others, such as YouTube's, open in the browser. Other pictures open in the image viewer. A linked image or GIF
+  with one. Others, such as YouTube's, open in the browser. Other pictures open in the image viewer, where a right click on the picture
+  offers Copy Image, Save Image, Copy Link and Open Link, as the message's
+  menu does. A linked image or GIF
   shows with the message's images, without its address when that's all the
   message says. Pictures come through Discord's
   media proxy (`images-ext-*.discordapp.net`), so Yapfast never contacts the
@@ -288,15 +303,19 @@ an error.
   them full screen. Full screen, as the image viewer shows a picture, the
   video is enlarged to fit the window with its bar under it; Space plays or
   pauses it, the arrow keys move five seconds, and Escape brings it back to
-  its cell. The worker draws its pictures at the size they show: playing,
+  its cell. A right click on it offers Save Video, Copy Link and Open Link. The worker draws its pictures at the size they show: playing,
   the next ones come at a new size; paused, the one showing is redrawn,
   which moving back to it would hold up while playing. MP4, MOV and WebM
   play, with H264, VP8, VP9 or AV1 pictures in 4:2:0, 4:2:2 or 4:4:4 at
   8 or 10 bits, or 4:2:0 at 12, and AAC, Opus, MP3, Vorbis or FLAC sound;
   HEVC, which iPhones record, doesn't, as libwebrtc's FFmpeg lacks it.
+  A WebM's transparency shows, at 8 bits: it's a second video, in each block's
+  BlockAdditional, whose brightness is the picture's alpha, which
+  `native/video.c` decodes with a second libvpx decoder when a packet has one.
   The file downloads into `discord-videos/` beside the account file, and
   plays as it arrives: the worker's reads wait for the download. It goes
-  when the video stops, as when the channel closes. Sound plays on the
+  when the video stops, as when its channel, or its thread beside the
+  channel, closes. Sound plays on the
   call's speakers through `audio_io.rs`, on Linux and Windows. Over the
   mute button a slider sets how loud, as does the wheel; its travel is
   squared, so its middle sounds about half as loud. Turning it to nothing
@@ -330,15 +349,70 @@ an error.
   picture arrived gets a code point in the Supplementary Private Use Area B,
   and each batch of them a colour bitmap (CBDT) font made on the fly, which
   text falls back to after Satoshi, so they wrap and select like letters.
+  A message's Unicode emoji are drawn the same way, from Twemoji's pictures,
+  in the top of that area, counting down so the two stay apart. They need no
+  font at runtime: `build.rs` makes one font of all of them, which the program
+  carries and maps rather than copies, so an emoji is as cheap as a letter. An
+  emoji of one character answers to its own code point as well as to the one
+  the rewrite gives it, so text that keeps it as typed, as the composer's draft
+  does, draws Twemoji's picture too, and a sequence, such as a flag or a skin
+  tone, is joined into its one picture by the font's ligatures. A
+  `:shortcode:` sent without taking its completion draws as its emoji. A
+  picture is 22px in the 16px text, and 48px in the large text a message of
+  emoji alone shows. That is taller than the line, so a `StyledText` and the
+  composer let text past its box by 4px rather than cutting an emoji off, and
+  each bitmap has a transparent margin, as Skia scales one without smoothing its
+  edges. A click on an emoji, custom or Unicode, opens its card: its name
+  between colons, a line saying what it is, and, for a server's, the server it
+  is from, which opens on a click. `GET /guilds/{guild.id}/preview` says how
+  many of the server's members are online and whether Discover lists it, so
+  the card shows "3,999 Online" beside "Discoverable Server". It is asked
+  for once for each server and kept; until it answers the count is left out,
+  and the note follows whether Yapfast has the server as a Community. An
+  emoji of a server that can't be reached, one this account never joined or
+  one that's gone, draws no server: its card says it is from a server that is
+  either invite-only or unavailable, as Discord's does. The card
+  follows the emoji through a link
+  text falls back to (`yapfast:emoji/` and the emoji's code points, or `c/`
+  and a custom emoji's id), as a mention follows its own.
   The picker, suggestions and reaction buttons show the picture itself, so
   the hundreds a picker lists add no fonts; a quiet square holds each place
   until its picture arrives. A message of only
   emoji, up to 30, shows them large, as Discord does. Without Nitro, the
   picker offers only the open server's emoji, none animated, and sending
   turns `:name:` into Discord's `<:name:id>` only for those. Animated emoji
-  show their first frame.
-- Stickers show as pictures at 160px, PNG and APNG stickers from the CDN and
-  GIF ones from the media proxy. Lottie stickers render locally from the
+  play in message text, in a reaction chip and in the picker's grid. In the
+  text the current frame is drawn over the glyph already there, so no
+  paragraph is shaped again for a frame. Frames decode off the thread that
+  draws, ahead of the draw: the ones a refresh shows first, one decode for
+  each picture however many messages and cells show it, and a job for an
+  emoji that scrolled away before it started is dropped. The cache keeps 6 MiB
+  of frames, letting go the least recently shown while preserving message
+  animations pinned by the current view, and never one on screen. Eviction
+  removes the renderer's registry entry as well as the cache entry, so both
+  release their shared pixels. Closing the picker drops its unpinned frames and
+  queued jobs; a late decoder result for those rows is discarded. An emoji
+  shows its still first frame until its frames arrive, and if they never do.
+- The emoji picker's Favorites and the start of its Frequently used are the
+  account's own, as every Discord client of it shows them: `favorite_emojis`,
+  `emoji_frecency` and, for a reaction's picker, `emoji_reaction_frecency` in
+  `FrecencyUserSettings`, the second settings protobuf. They come with the
+  favourite GIFs' request when Discord connects, and through
+  USER_SETTINGS_PROTO_UPDATE, where a partial update's missing field keeps what
+  Yapfast had. They're ranked when they come, as Discord's client ranks them
+  (`rank_emojis`, the top 42), which weighs a use by its age otherwise than a
+  place's. This computer's reaction counts follow them. The settings name a
+  custom emoji by its id, shown greyed if it's locked here and not at all if
+  the account has left its server, and a Unicode emoji by Discord's name, such
+  as `slight_smile`; `src/discord_emoji_names.rs`, which
+  `scripts/discord-emoji-names` writes from emojibase-data (MIT, whose licence
+  packages carry), holds those that differ from GitHub's shortcodes, which the
+  `emojis` crate knows. A flag comes from its country's two letters. Yapfast
+  doesn't change them yet.
+- Stickers show as pictures 160px square, as Discord draws them, whatever size
+  their picture came at: the 160px one the CDN gives, decoded at that size
+  rather than the timeline's preview. PNG and APNG stickers come from the CDN
+  and GIF ones from the media proxy. Lottie stickers render locally from the
   CDN's JSON with ThorVG, one frame at a time, and follow the same animation
   playback setting as GIF stickers. Only a Lottie sticker's address
   (`ready::lottie_sticker`) decodes as Lottie; other pictures never reach
@@ -349,6 +423,27 @@ an error.
   current from RELATIONSHIP_ADD and RELATIONSHIP_REMOVE.
 - A reply's quoted line jumps to the original and highlights it for a
   moment, as described under [jumping to a message](#jumping-to-a-message).
+  It says the original was deleted only when `referenced_message` is
+  `null`. A message without the field, such as the update that brings a
+  link's preview, didn't look the original up, so an update keeps the quote
+  it had. A reply never seen with it looks the original up once it's on
+  screen: from the messages loaded, or else with
+  `GET /channels/{id}/messages?limit=1&around={id}`, as Discord's client
+  does, since user accounts can't ask for one message by its id. Any other
+  message in the answer means the original is gone. Replies ask one after
+  another, with one request for an original at a time; if Discord doesn't
+  answer, the line says it couldn't be loaded and still jumps there, and asks
+  again the next time the channel opens.
+  In Discord's style the quote reads "@Name" in the author's role colour
+  (`Reply.color`, from the member's roles when the original is known), in
+  regular weight, before 13px text in the secondary colour.
+- A picture in a message sits straight on the message background: a
+  transparent PNG or GIF shows no backdrop, as in Discord. Only the
+  loading skeleton draws a fill.
+- The context menus (channel, server, member and message) use Discord's
+  shades (`Theme.menu`, `Theme.menu-line`, `Theme.danger-text`), a 255px
+  minimum width, icons only on the rows Discord gives them, and a greyed
+  "Mark as read" first row when there is nothing to read.
 - Desktop notifications follow the person's Discord settings: each channel's,
   category's or server's level (every message, mentions only or nothing),
   falling back to the server's default, with mutes leaving only mentions. DMs
@@ -357,7 +452,8 @@ an error.
   joins, pins and call notices don't. Nothing notifies while the account's
   status is Do Not Disturb. They show while Yapfast
   isn't in front, titled with who wrote where, and clicking one opens the
-  conversation. On Linux they go to the freedesktop notification service.
+  conversation. On Linux they go to the freedesktop notification service; on
+  Windows they're toasts ([Windows](../windows-beta.md#notifications-on-windows)).
   Each also plays Yapfast's message sound, or its mention sound, unless it's in
   the conversation in front; see [voice](../voice.md#sounds).
 - Mentions in messages are links on a light fill, in the role's colour or the
@@ -370,6 +466,13 @@ an error.
   anyone may mention, and every role with @everyone and @here for those
   allowed to mention everyone. Sending turns each `@Name` into Discord's
   `<@id>` or `<@&id>`.
+- Typing `#` in a server channel suggests the server's text and voice
+  channels this account can see, in Discord's order, under CHANNELS, voice
+  channels with a speaker. Sending turns each `#name` into Discord's `<#id>`;
+  of channels whose names differ only in case, the one written so, and of two
+  written alike, the first listed. A `<#id>` of a channel in the message's
+  server shows as a mention, and clicking it opens the channel, a voice
+  channel's chat without joining its call. Any other shows as `#channel`.
 - Who else is typing shows above the composer, for ten seconds after Discord
   last said so or until their message arrives. Writing tells Discord Alice is
   typing, at most every eight seconds, unless a setting turns it off.
@@ -395,8 +498,10 @@ an error.
 ## GIFs
 
 The GIF button left of the emoji button, or Ctrl+G, opens a picker with two
-tabs, GIFs and Emoji, as Discord's does; Ctrl+E opens it on Emoji. Discord
-finds GIFs through Klipy, and Yapfast asks Discord as its desktop client does:
+tabs, GIFs and Emoji, as Discord's does; Ctrl+E opens it on Emoji. The two
+share the window: its left edge drags it wider, and each tab fits what it shows
+to that width. Discord finds GIFs through Klipy, and Yapfast asks Discord as
+its desktop client does:
 
 - The home is `GET /gifs/trending?media_format=tinywebp&locale=en-US`:
   trending terms, each with a picture, and one trending GIF. It shows a
@@ -412,6 +517,32 @@ finds GIFs through Klipy, and Yapfast asks Discord as its desktop client does:
   being written, and a search's pick is reported with `POST /gifs/select`
   `{id, q}`. Discord unfurls the URL into a gifv embed, whose picture Yapfast
   plays. Shift and a click puts the URL in the message instead.
+- A favourite's thumbnail is kept in `discord-gifs/`: a video, or a file up to
+  256 KiB, as it came, and any other as a VP9 WebM at the tile's width, which
+  keeps its frames and timing. One whose GIF is no longer
+  favourited goes when Discord's list comes at a start, and past 200 MiB the
+  least lately shown go.
+- A start fetches ahead, in the background, four at a time, the favourites
+  missing that need no encoding, up to 150 MiB in all: videos up to 8 MiB,
+  named by their address, and other files up to 256 KiB. Most favourites are
+  Discord's media proxy of a file, so these downloads come from Discord, though
+  outside its API's rate limits. A larger GIF is left for its tile, which
+  downloads and encodes it when it first shows: encoding every favourite at a
+  start would take hundreds of MiB. One too large or gone gets a `.skip` file,
+  so later starts don't ask for it. A host answering 429 ends the fetching until
+  the next start, and the log counts what it came to.
+- The first GIF of each of the home's trending terms is kept in
+  `discord-gif-home/`, fetched when the home's answer comes and pruned to what it
+  then offers, so those tiles animate from the disk. Nothing else of the home is
+  kept: the Favorites tile shows a favourite, which `discord-gifs/` holds, and
+  the Trending GIFs tile loads as it shows. The answer itself is kept beside
+  those pictures in `discord-gif-home.json` with the time it came, and a start
+  within a day shows it without asking Discord at all, whose trending terms move
+  daily. The favourites and the home are asked for once at a start, before the
+  picker is opened; if either fails, opening the picker tries again.
+- Discord's GIF endpoints take no page cursor — `/gifs/search` gives "as many as
+  Discord gives at once" — so trending and search show one page, as Discord's own
+  picker does, and there is nothing further to scroll for.
 - Only the GIFs in sight, and a screen either side, load and play; they come
   from Klipy's or Tenor's media hosts, at the size they show, and go when the
   picker closes. Dragging the picker wider moves and stretches the tiles
@@ -452,6 +583,64 @@ finds GIFs through Klipy, and Yapfast asks Discord as its desktop client does:
 
   The picture downloads to disk as it comes, so a full-size GIF of tens of
   megabytes takes no memory, and the thumbnail plays from its file.
+
+## Stickers
+
+A Stickers tab in the same picker, beside GIFs and Emoji, and a sticker button
+of its own between the GIF's and the emoji's. A search field heads it, as
+Discord's client's does: what it holds keeps the stickers whose names hold it,
+and Enter sends the first of them. The collections run down its left —
+Frequently Used, the open server's, then Discord's default packs — and the
+grid shows the one the rail chose under the collection's name, in columns of
+96px tiles as Discord's client draws them, 4 of them at the 498px the picker
+opens at. A click sends one. The picker's left edge drags it wider as it does
+for the GIFs and the emoji, and the grid takes another 96px column as it goes;
+the width is the same for all three tabs and comes back at the next start
+(`picker_width`).
+
+- Frequently Used lists the 8 stickers this device sent most, by how often it
+  sent them, kept in `layout.json` as the frequent reactions are. Its rail
+  button and its heading carry a clock, Yapfast's own drawing, rather than a
+  system emoji.
+- A collection's rail button is its picture, 32px: a server's icon, or a
+  pack's first sticker. A server's heading carries the same icon at 16px
+  before its name, which is written as it is named, not in capitals.
+
+- A server's own stickers are the guild object's `stickers`, as READY and
+  GUILD_CREATE carry them and GUILD_STICKERS_UPDATE replaces them, which is
+  where Discord's client reads them: nothing asks for a server's list. One
+  with `available: false`, which the server's boosts no longer cover, isn't
+  listed, as Discord's client leaves it out. The picker makes its lists from
+  the snapshot as it opens, follows a change while it is open, and lets go of
+  them as it closes.
+- The default packs are `GET /sticker-packs`, with the sticker packs' ids,
+  names and stickers. Yapfast keeps them in `discord-sticker-packs.json`,
+  public and unsealed, which unlinking deletes, and shows them at once at a
+  start within a day of
+  Discord's answer; past that it asks again, which the snapshot asks at every
+  start and the picker asks as it opens.
+- The pictures of every sticker the picker offers — the collection buttons'
+  too — are fetched ahead into `discord-pictures/` through
+  `DiscordCommand::PrefetchPictures`, as a start and a changed list bring
+  them, which downloads and keeps without decoding or holding anything, so the tiles read them from the disk instead
+  of waiting on the CDN, and cost no memory until they show. A tile's picture
+  is decoded at 96px when it shows, a Lottie sticker's JSON with ThorVG as
+  stickers in messages are, and let go of when the picker closes or the tile
+  scrolls out of sight.
+- A click sends `POST /channels/{id}/messages` with `sticker_ids`, a message of
+  the sticker alone as Discord's client sends it; the gateway's MESSAGE_CREATE
+  shows it, as it shows a poll. A sticker that couldn't be sent says why in
+  the channel.
+- Discord's default packs are anyone's to send, and the open server's own
+  stickers too; another server's, and every server's in a DM, need Nitro and
+  show greyed with a lock until then, as Discord's client has them
+  (`SENDABLE`, `SENDABLE_WITH_PREMIUM`). A favourite or frequent sticker from
+  a server this account left is no one's. In a server's channel that denies
+  Use External Stickers, another server's are locked even with Nitro, as
+  Discord's client locks them; until the server's roles are known they
+  aren't.
+- A sticker sent closes the picker as closing it does, and the renderer's
+  caches go a second later.
 
 ## Jumping to a message
 
@@ -606,3 +795,18 @@ Discord's do, built alike in `src/ui/menus.rs` (`Notify`):
   heading names its first channel, and Yapfast finds the channel's category
   (`Application::category_of`); an empty category's heading names the
   category itself.
+
+## Writing without permission
+
+In Discord mode, in a channel the account can read but not write in (no
+`SEND_MESSAGES`, a locked thread or an archived one), the composer is one
+disabled bar in place of the box and its toolbar, with Discord's words "You do
+not have permission to send messages in this channel."
+A timed-out account keeps its own banner.
+
+## Dates
+
+A day divider reads 12px semibold. With a 12-hour clock dates are month-first
+as in en-US ("November 4, 2026"); with a 24-hour clock they are day-first,
+unless Settings chooses a date format. The chat header
+puts a 4px round dot between the channel name and its topic.

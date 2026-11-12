@@ -174,6 +174,30 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+impl Refused {
+    /// Whether the host asked to be asked less.
+    pub fn rate_limited(&self) -> bool {
+        self.0 == StatusCode::TOO_MANY_REQUESTS
+    }
+
+    /// Whether the file isn't there any more.
+    pub fn gone(&self) -> bool {
+        matches!(self.0, StatusCode::NOT_FOUND | StatusCode::GONE)
+    }
+}
+
+/// A download larger than it was allowed to be.
+#[derive(Debug)]
+pub struct TooLarge;
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the file is too large")
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 /// A download that Discord stopped answering for [`STALL`], given up so it
 /// doesn't hold its turn.
 #[derive(Debug)]
@@ -480,6 +504,19 @@ impl Api {
         }
     }
 
+    /// A message of a channel, or none once it's gone. User accounts can't
+    /// ask for one message by its id, so this asks as Discord's client does,
+    /// for the one around it, which is another message when it's gone.
+    pub async fn message(&self, channel: &str, id: &str) -> Result<Option<Value>> {
+        let path = format!("/channels/{channel}/messages?limit=1&around={id}");
+        match self.json(self.request(Method::GET, &path)).await? {
+            Value::Array(messages) => Ok(messages
+                .into_iter()
+                .find(|message| message["id"].as_str() == Some(id))),
+            _ => bail!("could not understand Discord's answer"),
+        }
+    }
+
     /// Sends a message, as a reply when `options` names one in the same
     /// channel, with uploaded files.
     pub async fn send(
@@ -522,6 +559,16 @@ impl Api {
     pub async fn send_poll(&self, channel: &str, poll: &NewPoll, nonce: &str) -> Result<Value> {
         let mut body = message_body("", nonce);
         body["poll"] = poll.body();
+        let path = format!("/channels/{channel}/messages");
+        self.json(with_json(self.request(Method::POST, &path), &body))
+            .await
+    }
+
+    /// Posts a sticker, a message with nothing else, as Discord's client
+    /// does when a sticker is clicked in its picker.
+    pub async fn send_sticker(&self, channel: &str, sticker: &str, nonce: &str) -> Result<Value> {
+        let mut body = message_body("", nonce);
+        body["sticker_ids"] = json!([sticker]);
         let path = format!("/channels/{channel}/messages");
         self.json(with_json(self.request(Method::POST, &path), &body))
             .await
@@ -587,6 +634,54 @@ impl Api {
         if let Some(guild) = guild {
             path.push_str(&format!("&guild_id={guild}"));
         }
+        self.json(self.request(Method::GET, &path)).await
+    }
+
+    /// The feed behind the member list's Activity panel, from where
+    /// `refresh_token` left off; see [`crate::activity_feed`].
+    pub async fn activity_feed(&self, refresh_token: Option<&str>) -> Result<Value> {
+        let mut path =
+            "/content-inventory/users/@me?for_game_profile=false&feature=inbox".to_owned();
+        if let Some(token) = refresh_token {
+            path.push_str(&format!("&refresh_token={}", encode(token)));
+        }
+        self.json(self.request(Method::GET, &path)).await
+    }
+
+    /// A user's levelling badges, with their levels and how far along they
+    /// are: `{"badges": [...]}`. The tooltips of a profile's badges show it.
+    pub async fn badges(&self, user: &str) -> Result<Value> {
+        self.json(self.request(Method::GET, &format!("/users/{user}/badges")))
+            .await
+    }
+
+    /// A shop product, such as the profile effect of a SKU, as the client
+    /// fetches it to show the effect.
+    pub async fn collectibles_product(&self, sku: &str) -> Result<Value> {
+        self.json(self.request(Method::GET, &format!("/collectibles-products/{sku}")))
+            .await
+    }
+
+    /// What someone did lately, as the client fetches it for their profile's
+    /// Activity tab: `{entries: [{content_type, extra, ...}]}`.
+    pub async fn outbox(&self, user: &str) -> Result<Value> {
+        let path = format!("/content-inventory/users/{user}/outbox");
+        self.json(self.request(Method::GET, &path)).await
+    }
+
+    /// Games by their ids, at most [`crate::widgets::GAMES_AT_ONCE`], as the
+    /// client fetches them for a profile's widgets: `[{id, name, media: {icon,
+    /// cover}, ...}]`, without those Discord doesn't know.
+    pub async fn games(&self, ids: &[&str]) -> Result<Value> {
+        let query: Vec<_> = ids.iter().map(|id| format!("game_ids={id}")).collect();
+        let path = format!("/games?{}", query.join("&"));
+        self.json(self.request(Method::GET, &path)).await
+    }
+
+    /// A wishlist, its owner's or anyone's, as the client fetches it for a
+    /// profile: `{id, user_id, wishlist_items: [{sku_id, sku_name, sku, ...}]}`.
+    pub async fn wishlist(&self, id: &str) -> Result<Value> {
+        let path = format!("/wishlists/{id}?source=user_profile");
         self.json(self.request(Method::GET, &path)).await
     }
 
@@ -1444,6 +1539,14 @@ impl Api {
         self.json(self.request(Method::GET, &path)).await
     }
 
+    /// A server's preview: its name, its icon, how many of its members are
+    /// online, and the features it lists, as Discord's client asks for a
+    /// server's card.
+    pub async fn guild_preview(&self, guild: &str) -> Result<Value> {
+        let path = format!("/guilds/{guild}/preview");
+        self.json(self.request(Method::GET, &path)).await
+    }
+
     /// Adds a custom emoji: `image` is a data URI. Discord answers with
     /// the emoji.
     pub async fn create_emoji(&self, guild: &str, name: &str, image: &str) -> Result<Value> {
@@ -1464,6 +1567,12 @@ impl Api {
     pub async fn delete_emoji(&self, guild: &str, emoji: &str) -> Result<()> {
         let path = format!("/guilds/{guild}/emojis/{emoji}");
         self.empty(self.request(Method::DELETE, &path)).await
+    }
+
+    /// Discord's default sticker packs, as its own client offers them:
+    /// every account has them, so it takes no permission.
+    pub async fn sticker_packs(&self) -> Result<Value> {
+        self.json(self.request(Method::GET, "/sticker-packs")).await
     }
 
     /// A server's stickers, each with who uploaded it.
@@ -1626,6 +1735,20 @@ impl Api {
         self.json(with_json(
             self.request(Method::PATCH, "/users/@me/profile"),
             body,
+        ))
+        .await
+    }
+
+    /// Chooses the server whose tag this account wears, or none, as Discord's
+    /// profile editor saves it. USER_UPDATE follows.
+    pub async fn set_server_tag(&self, server: Option<&str>) -> Result<()> {
+        let body = serde_json::json!({
+            "identity_guild_id": server,
+            "identity_enabled": server.is_some(),
+        });
+        self.empty(with_json(
+            self.request(Method::PUT, "/users/@me/clan"),
+            &body,
         ))
         .await
     }
@@ -2031,11 +2154,14 @@ impl Api {
         use std::io::Write;
         allowed(url)?;
         let mut response = self.get_file(url).await?;
+        if response.content_length().is_some_and(|size| size > limit) {
+            return Err(TooLarge.into());
+        }
         let mut size = 0;
         while let Some(chunk) = self.next_chunk(&mut response).await? {
             size += chunk.len() as u64;
             if size > limit {
-                bail!("the file is too large");
+                return Err(TooLarge.into());
             }
             file.write_all(&chunk).context("could not keep the file")?;
         }
@@ -2614,6 +2740,71 @@ mod tests {
         }
     }
 
+    /// What reaches the server when a tag is chosen and when it's taken off.
+    #[tokio::test]
+    async fn a_server_tag_goes_to_its_own_endpoint() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = tokio::spawn(async move {
+            let mut requests = vec![];
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut read = vec![];
+                let (head, body) = loop {
+                    let mut chunk = [0; 4096];
+                    let got = socket.read(&mut chunk).await.unwrap();
+                    read.extend_from_slice(&chunk[..got]);
+                    let text = String::from_utf8_lossy(&read).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_lowercase()
+                                .strip_prefix("content-length: ")?
+                                .parse::<usize>()
+                                .ok()
+                        })
+                        .unwrap_or_default();
+                    if body.len() >= length {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                };
+                socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let line = head.lines().next().unwrap().to_owned();
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                requests.push((line, body));
+            }
+            requests
+        });
+        let mut api = super::Api::anonymous().unwrap();
+        api.base = format!("http://{address}/api/v9");
+        api.set_server_tag(Some("9")).await.unwrap();
+        api.set_server_tag(None).await.unwrap();
+        let line = "PUT /api/v9/users/@me/clan HTTP/1.1".to_owned();
+        assert_eq!(
+            requests.await.unwrap(),
+            [
+                (
+                    line.clone(),
+                    serde_json::json!({"identity_guild_id": "9", "identity_enabled": true})
+                ),
+                (
+                    line,
+                    serde_json::json!({"identity_guild_id": null, "identity_enabled": false})
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn downloads_only_from_discord() {
         assert!(super::discord_file(
@@ -2671,5 +2862,15 @@ mod tests {
             refusal(StatusCode::UNAUTHORIZED, &login).to_string(),
             super::UNAUTHORIZED
         );
+    }
+
+    #[test]
+    fn a_429_is_a_rate_limit_and_other_refusals_are_not() {
+        use super::{Refused, StatusCode};
+        assert!(Refused(StatusCode::TOO_MANY_REQUESTS).rate_limited());
+        assert!(!Refused(StatusCode::NOT_FOUND).rate_limited());
+        assert!(!Refused(StatusCode::FORBIDDEN).rate_limited());
+        assert!(Refused(StatusCode::NOT_FOUND).gone());
+        assert!(!Refused(StatusCode::TOO_MANY_REQUESTS).gone());
     }
 }

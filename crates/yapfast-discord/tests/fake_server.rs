@@ -9,7 +9,7 @@ use yapfast_discord::{
     api::Span,
     client,
     member_list::{ListedMember, Presence},
-    message::Shown,
+    message::{Reply, Shown},
     notifications::{Change, Level},
     ready::{Access, Deletes, PRIVATE},
     remote_auth::{self, Step},
@@ -1177,10 +1177,16 @@ impl Games {
     ];
 
     fn new() -> Games {
-        // In /tmp, as a socket's path must stay under 108 bytes.
+        // As short a path as a socket's may be, which must stay under 108
+        // bytes: /tmp, and on Windows the system's temporary directory, the
+        // shortest there is.
+        #[cfg(not(windows))]
+        let base = std::path::PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let base = std::env::temp_dir();
         let directory = tempfile::Builder::new()
             .prefix("yapfast-rpc")
-            .tempdir_in("/tmp")
+            .tempdir_in(base)
             .unwrap();
         let paths = [
             directory.path().to_owned(),
@@ -1316,6 +1322,180 @@ impl Fixture {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn fetches_the_favourite_and_used_emoji_with_the_favourite_gifs() {
+    let Fixture { _fake, discord, .. } =
+        Fixture::start("fetches_the_favourite_and_used_emoji_with_the_favourite_gifs").await;
+    let (gifs, emojis) = discord.favorite_gifs_and_emojis().await.unwrap();
+    assert!(!gifs.is_empty());
+    let names = |used: Option<Vec<(String, yapfast_discord::frecency::Uses)>>| {
+        used.unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(emojis.favorites.unwrap()[1], "skull_crossbones");
+    assert_eq!(names(emojis.used), ["joy", "thumbsup_tone4"]);
+    assert_eq!(names(emojis.reactions), ["fire", "100"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn a_star_saves_the_favourite_emoji_and_leaves_the_rest() {
+    let Fixture { _fake, discord, .. } =
+        Fixture::start("a_star_saves_the_favourite_emoji_and_leaves_the_rest").await;
+    let (gifs, before) = discord.favorite_gifs_and_emojis().await.unwrap();
+    let mut favorites = before.favorites.unwrap();
+    favorites.push("joy".into());
+    discord.set_favorite_emojis(&favorites).await.unwrap();
+    // The favourites are the new ones, and the GIFs and the uses stay.
+    let (kept_gifs, after) = discord.favorite_gifs_and_emojis().await.unwrap();
+    assert_eq!(after.favorites.as_ref(), Some(&favorites));
+    assert_eq!(kept_gifs, gifs);
+    assert_eq!(after.used, before.used);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn fetches_the_profile_effect_a_profile_names() {
+    let Fixture {
+        _fake,
+        discord,
+        guild,
+        bob,
+        ..
+    } = Fixture::start("fetches_the_profile_effect_a_profile_names").await;
+    // Bob's profile names an effect; Carol's, none.
+    let profile = discord.profile(&guild, &bob, |_| {}).await.unwrap();
+    let sku = profile.effect.expect("Bob equips an effect");
+    let carol = discord
+        .profile(&guild, "1400000000000000003", |_| {})
+        .await
+        .unwrap();
+    assert_eq!(carol.effect, None);
+    // The shop describes its layers: an intro that plays once and a loop.
+    let effect = discord.profile_effect(&sku).await.unwrap().unwrap();
+    assert_eq!(effect.layers.len(), 2);
+    let (intro, looping) = (&effect.layers[0], &effect.layers[1]);
+    assert_eq!(
+        (intro.start, intro.duration, intro.looped),
+        (0, 2000, false)
+    );
+    assert_eq!(
+        (
+            looping.start,
+            looping.duration,
+            looping.loop_delay,
+            looping.looped,
+            looping.y
+        ),
+        (1500, 3000, 1000, true, 20)
+    );
+    // Its pictures are on the CDN.
+    let layer = discord.download(&looping.src, 1 << 24).await.unwrap();
+    assert_eq!(&layer[16..24], &[0, 0, 1, 194, 0, 0, 3, 112], "450x880");
+    let still = discord
+        .download(effect.still.as_deref().unwrap(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(still.starts_with(b"\x89PNG"));
+    // Asked again, it comes from what was kept; a SKU that isn't one is nothing.
+    assert!(Arc::ptr_eq(
+        &effect,
+        &discord.profile_effect(&sku).await.unwrap().unwrap()
+    ));
+    assert!(discord.profile_effect("1").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn shows_decorations_and_nameplates() {
+    let Fixture {
+        _fake,
+        discord,
+        snapshot,
+        guild,
+        general,
+        bob,
+        ..
+    } = Fixture::start("shows_decorations_and_nameplates").await;
+    // Alice's own user, from READY, has both; her account card shows them.
+    let account = snapshot.account.as_ref().unwrap();
+    assert!(account.decoration.as_deref().is_some_and(|url| {
+        url.ends_with("/media/v1/collectibles-shop/1500000000000000003/static")
+    }));
+    let plate = account.nameplate.as_ref().unwrap();
+    assert_eq!(plate.colors, Some([0xdc3e97, 0xf957b3]), "bubble gum");
+    assert!(
+        plate
+            .picture
+            .ends_with("/collectibles-shop/1500000000000000004/static")
+    );
+
+    // The member list's users carry them: both for Bob, a nameplate for Carol.
+    let mut live = discord.live();
+    discord.view(&guild, Some(&general));
+    let members = live_where(&mut live, |event| match event {
+        Live::Members { channel, members } if channel == general => Some(members),
+        _ => None,
+    })
+    .await;
+    let person = |name: &str| members.iter().find(|member| member.name == name).unwrap();
+    assert!(person("Bob").decoration.is_some() && person("Bob").nameplate.is_some());
+    assert!(person("Carol").decoration.is_none());
+    assert_eq!(
+        person("Carol").nameplate.as_ref().unwrap().colors,
+        Some([0x730bc8, 0x972fed])
+    );
+    // Dave has none of his own, but wears a decoration and a nameplate for
+    // this server alone, which member objects carry; Bob's name takes a
+    // style there, and Carol's everywhere.
+    assert!(
+        person("Dave")
+            .decoration
+            .as_deref()
+            .is_some_and(|url| url.ends_with("/collectibles-shop/1500000000000000005/static"))
+    );
+    assert_eq!(
+        person("Dave").nameplate.as_ref().unwrap().colors,
+        Some([0x086460, 0x7deed7])
+    );
+    let bob_style = person("Bob").style.unwrap();
+    assert_eq!((bob_style.font, bob_style.effect), (14, 3));
+    assert_eq!(bob_style.colors(), [0x00ff99]);
+    let carol_style = person("Carol").style.unwrap();
+    assert_eq!((carol_style.font, carol_style.effect), (3, 2));
+    assert_eq!(carol_style.colors(), [0xff7eb3, 0x7a5cff]);
+    assert!(person("Alice").style.is_none());
+
+    // What messages learn of an author is the same as the list's.
+    discord
+        .history(&guild, &general, Span::Latest)
+        .await
+        .unwrap();
+    assert_eq!(
+        discord.decoration(Some(&guild), &bob),
+        person("Bob").decoration
+    );
+
+    // Both pictures are on the CDN, as PNGs, at the address Discord's client
+    // asks for.
+    let decoration = discord
+        .download(person("Bob").decoration.as_deref().unwrap(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&decoration[16..24], &[0, 0, 1, 32, 0, 0, 1, 32], "288x288");
+    let strip = discord
+        .download(
+            &person("Carol").nameplate.as_ref().unwrap().picture,
+            1 << 20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(&strip[16..24], &[0, 0, 1, 192, 0, 0, 0, 84], "448x84");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
 async fn reads_history_and_member_lists() {
     let Fixture {
         _fake,
@@ -1415,7 +1595,7 @@ async fn reads_history_and_member_lists() {
         .await
         .unwrap();
     assert!(preview.starts_with(b"\x89PNG"));
-    assert_eq!(&preview[16..24], &[0, 0, 1, 104, 0, 0, 0, 225], "360x225");
+    assert_eq!(&preview[16..24], &[0, 0, 2, 38, 0, 0, 1, 88], "550x344");
 
     // The channel's member list arrives once it's on screen, grouped as in
     // Discord: the hoisted Mods role, then online, then offline.
@@ -1539,6 +1719,56 @@ async fn reads_history_and_member_lists() {
         !general.unread && general.last_read.to_string() == newest
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn a_reply_looks_up_the_original_discord_left_out() {
+    let Fixture {
+        _fake,
+        discord,
+        server,
+        guild,
+        general,
+        ..
+    } = Fixture::start("a_reply_looks_up_the_original_discord_left_out").await;
+    let history = async || {
+        discord
+            .history(&guild, &general, Span::Latest)
+            .await
+            .unwrap()
+            .messages
+    };
+    let first = history().await.swap_remove(0);
+    let reply = control(
+        server,
+        "POST",
+        &format!("/_control/unlooked-reply?channel={general}&to={}", first.id),
+        "",
+    );
+    let replied = history()
+        .await
+        .into_iter()
+        .find(|message| message.id == reply.trim())
+        .unwrap();
+    assert_eq!(
+        replied.reply,
+        Some(Reply::Unknown {
+            id: first.id.clone()
+        })
+    );
+    let original = discord.original(&guild, &general, &first.id).await.unwrap();
+    assert!(
+        matches!(&original, Some(Reply::Message { id, content, .. })
+            if *id == first.id && *content == first.content),
+        "{original:?}"
+    );
+    // Asking around one that's gone answers with its neighbor.
+    let gone = (first.id.parse::<u64>().unwrap() - 1).to_string();
+    assert_eq!(
+        discord.original(&guild, &general, &gone).await.unwrap(),
+        None
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2354,17 +2584,32 @@ async fn shows_profiles() {
         discord,
         guild,
         bob,
+        server,
         ..
     } = Fixture::start("shows_profiles").await;
     // Bob's profile: in the server, his server bio wins over his own; from
     // a DM, his own shows.
-    let in_server = discord.profile(&guild, &bob, |_| {}).await.unwrap();
+    let mut in_server = discord.profile(&guild, &bob, |_| {}).await.unwrap();
+    // The profile's member teaches Names his roles, which colour his name in
+    // messages.
+    let snapshot = discord.snapshots().borrow().clone();
+    let shared = snapshot
+        .servers
+        .iter()
+        .find(|shared| shared.id == guild)
+        .unwrap();
+    assert_eq!(
+        discord.color(shared, &bob),
+        Some(0x3498db),
+        "Bob's name takes the Mods role's blue"
+    );
     assert_eq!(in_server.name, "Bob");
     assert_eq!(in_server.pronouns.as_deref(), Some("he/him"));
     assert_eq!(in_server.bio.as_deref(), Some("Keeps #general tidy."));
     assert!(
         in_server
             .banner
+            .as_ref()
             .is_some_and(|banner| banner.contains("/banners/"))
     );
     assert_eq!(in_server.roles.len(), 1, "Bob is a Mod");
@@ -2373,9 +2618,87 @@ async fn shows_profiles() {
     assert_eq!(in_server.mutual_servers[0].id, guild);
     assert_eq!(in_server.mutual_friends.len(), 1);
     assert_eq!(in_server.mutual_friends[0].name, "Carol");
+    // Bob wears the server's tag; Carol has none.
+    let tag = in_server.tag.as_ref().expect("Bob has a server tag");
+    assert_eq!(&*tag.text, "BOB");
+    assert!(
+        tag.badge
+            .as_deref()
+            .is_some_and(|url| url.contains(&format!("/clan-badges/{guild}/")))
+    );
+    assert_eq!(discord.server_tag(&bob).as_ref(), Some(tag));
+    let badges: Vec<_> = in_server
+        .badges
+        .iter()
+        .map(|badge| badge.description.as_str())
+        .collect();
+    assert_eq!(
+        badges,
+        ["HypeSquad Bravery", "Active Developer", "Spielzeit"]
+    );
+    assert!(in_server.badges[0].link.is_some() && in_server.badges[1].link.is_none());
+    // The levels come after the profile, from /users/{id}/badges, and only the
+    // badge that levels up has one.
+    assert!(in_server.badges.iter().all(|badge| badge.level.is_none()));
+    assert!(
+        discord
+            .badge_levels(&guild, &bob, &mut in_server.badges)
+            .await
+    );
+    // Discord is asked once while the profile is kept, which has the levels.
+    let mut again = discord.profile(&guild, &bob, |_| {}).await.unwrap();
+    assert!(again.badges[2].level.is_some());
+    assert!(!discord.badge_levels(&guild, &bob, &mut again.badges).await);
+    assert_eq!(control(server, "GET", "/_control/badge-reads", ""), "1");
+    assert!(
+        in_server.badges[..2]
+            .iter()
+            .all(|badge| badge.level.is_none())
+    );
+    let level = in_server.badges[2]
+        .level
+        .as_ref()
+        .expect("playing time has a level");
+    assert_eq!(level.kind.as_deref(), Some("Spielzeit"));
+    assert_eq!(level.title, "Eisern");
+    assert_eq!(level.progress, "1.816 Stunden gespielt");
+    assert!(
+        level
+            .picture
+            .ends_with("d7a2df844cda56877b016e667f2fecead85a65c68a1487d4b2f94300d9d20f71.svg")
+    );
     let own = discord.profile(PRIVATE, &bob, |_| {}).await.unwrap();
     assert!(own.bio.is_some_and(|bio| bio.starts_with("Plays bass")));
     assert!(own.roles.is_empty() && own.joined.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn previews_a_server_for_the_card_of_its_emoji() {
+    let Fixture {
+        _fake,
+        discord,
+        guild,
+        ..
+    } = Fixture::start("previews_a_server_for_the_card_of_its_emoji").await;
+    let preview = discord.guild_preview(&guild).await.unwrap();
+    assert_eq!(preview.guild, guild);
+    assert_eq!(preview.name, "Server");
+    assert!(
+        preview
+            .icon
+            .is_some_and(|icon| icon.contains(&format!("/icons/{guild}/")))
+    );
+    assert_eq!(preview.members, Some(4), "Alice, Bob, Carol and Dave");
+    assert_eq!(preview.online, Some(3), "Dave is offline");
+    assert!(
+        !preview.discoverable,
+        "the fake's server lists no DISCOVERABLE"
+    );
+    assert!(
+        discord.guild_preview("1400000000000000999").await.is_err(),
+        "not one of Alice's servers"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2863,6 +3186,192 @@ async fn calls_and_goes_live() {
     call.leave();
     discord.leave(&guild);
     snapshot_where(&discord, |snapshot| in_lounge(snapshot).is_none()).await;
+}
+
+/// Address discovery's UDP asks can be lost, on a lossy link or behind a
+/// NAT: a call and a stream ask again until the voice server answers, and a
+/// stream whose server never answers gives up after five asks, five seconds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn asks_again_when_address_discovery_is_lost() {
+    let Fixture {
+        _fake,
+        discord,
+        server,
+        guild,
+        lounge,
+        bob,
+        ..
+    } = Fixture::start("asks_again_when_address_discovery_is_lost").await;
+    let asks = || -> serde_json::Value {
+        serde_json::from_str(&control(server, "GET", "/_control/discovery-drop", "")).unwrap()
+    };
+    let assigned = discord.join(&guild, &lounge).await.unwrap();
+    post_control(server, "/_control/discovery-drop?count=2", "");
+    let _call = timeout(
+        WAIT,
+        Call::connect(&assigned, &guild, &lounge, Arc::new(Quiet)),
+    )
+    .await
+    .expect("timed out connecting to voice")
+    .unwrap();
+    assert_eq!(asks(), serde_json::json!({"dropped": 2, "answered": 1}));
+
+    // Watching Bob, the stream's first three asks are lost.
+    let watched = discord
+        .watch(&stream::key(&guild, &lounge, &bob))
+        .await
+        .unwrap();
+    post_control(server, "/_control/discovery-drop?count=3", "");
+    let decodes = vec![Codec::H264, Codec::Vp8];
+    let again = (watched.clone(), decodes.clone());
+    tokio::task::spawn_blocking(move || watch_frames(&again.0, again.1, 3))
+        .await
+        .unwrap();
+    assert_eq!(asks(), serde_json::json!({"dropped": 5, "answered": 2}));
+
+    // A voice server that never answers.
+    post_control(server, "/_control/discovery-drop?count=100", "");
+    let started = std::time::Instant::now();
+    let receiver = StreamReceiver::start(watched, decodes).unwrap();
+    let reason = loop {
+        assert!(started.elapsed() < WAIT, "{:?}", receiver.link());
+        if let Link::Ended(reason) = receiver.link() {
+            break reason;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let took = started.elapsed();
+    assert_eq!(
+        reason,
+        "the voice server didn't answer address discovery, asked 5 times over 5 s"
+    );
+    assert!(
+        (Duration::from_secs(5)..Duration::from_secs(7)).contains(&took),
+        "{took:?}"
+    );
+    assert_eq!(asks(), serde_json::json!({"dropped": 10, "answered": 2}));
+}
+
+/// A call's audio, as [`Hearer`] hears it, and why its connection dropped.
+#[derive(Default)]
+struct Dropping {
+    heard: Hearer,
+    dropped: std::sync::Mutex<Vec<String>>,
+}
+
+impl Listener for Dropping {
+    fn tick(&self, voices: &[(u64, &[i16])]) {
+        self.heard.tick(voices);
+    }
+    fn disconnected(&self, reason: &str) {
+        self.dropped.lock().unwrap().push(reason.to_owned());
+    }
+}
+
+/// Joins the Lounge, connecting a call that reports to `listener`.
+async fn join_lounge(
+    fixture: &Fixture,
+    listener: Arc<Dropping>,
+) -> (yapfast_discord::service::VoiceServer, Call) {
+    let assigned = fixture
+        .discord
+        .join(&fixture.guild, &fixture.lounge)
+        .await
+        .unwrap();
+    let call = timeout(
+        WAIT,
+        Call::connect(&assigned, &fixture.guild, &fixture.lounge, listener),
+    )
+    .await
+    .expect("timed out connecting to voice")
+    .unwrap();
+    (assigned, call)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn a_call_follows_a_move_to_another_voice_server() {
+    let fixture = Fixture::start("a_call_follows_a_move_to_another_voice_server").await;
+    let (discord, server, guild) = (&fixture.discord, fixture.server, &fixture.guild);
+    let listener = Arc::new(Dropping::default());
+    let (assigned, mut call) = join_lounge(&fixture, listener.clone()).await;
+    let mut live = discord.live();
+    // Someone drags Alice to Create Room, on another voice server: her
+    // voice state says so, the old server closes the call with 4014, and
+    // the new server is named just after, as in a user's log.
+    let to = discord
+        .snapshots()
+        .borrow()
+        .servers
+        .iter()
+        .flat_map(|server| &server.voice_channels)
+        .find(|found| found.name == "Create Room")
+        .map(|found| found.id.clone())
+        .unwrap();
+    post_control(server, &format!("/_control/voice-move?channel={to}"), "");
+    let channel = live_where(&mut live, |event| match event {
+        Live::VoiceChannel {
+            guild: moved,
+            channel,
+        } if moved == *guild => Some(channel),
+        _ => None,
+    })
+    .await;
+    assert_eq!(channel, to);
+    let moved = live_where(&mut live, |event| match event {
+        Live::VoiceMoved {
+            guild: moved,
+            server,
+        } if moved == *guild => Some(server),
+        _ => None,
+    })
+    .await;
+    assert_eq!(moved.session_id, assigned.session_id);
+    until("the old connection closed", || {
+        !listener.dropped.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(listener.dropped.lock().unwrap()[0].contains("4014"));
+    // The call waited, and carries on there: Bob's tone comes through.
+    timeout(WAIT, call.move_to(&moved, &to))
+        .await
+        .expect("timed out moving the call")
+        .unwrap();
+    post_control(server, "/_control/bob-speak", "");
+    let bob: u64 = fixture.bob.parse().unwrap();
+    until("Bob's tone was heard", || {
+        listener
+            .heard
+            .0
+            .lock()
+            .unwrap()
+            .get(&bob)
+            .copied()
+            .unwrap_or(0)
+            > 3_000
+    })
+    .await;
+    assert_eq!(listener.dropped.lock().unwrap().len(), 1);
+    call.leave();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn a_call_disconnected_from_voice_ends_after_the_grace() {
+    let fixture = Fixture::start("a_call_disconnected_from_voice_ends_after_the_grace").await;
+    let listener = Arc::new(Dropping::default());
+    let (assigned, mut call) = join_lounge(&fixture, listener.clone()).await;
+    // Someone disconnects Alice from voice: 4014, and no new server.
+    post_control(fixture.server, "/_control/voice-kick", "");
+    until("the connection closed", || {
+        !listener.dropped.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(yapfast_discord::voice::MOVE_GRACE + Duration::from_millis(500)).await;
+    let late = call.move_to(&assigned, &fixture.lounge).await.unwrap_err();
+    assert_eq!(late.to_string(), "the call has ended");
+    assert_eq!(listener.dropped.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3572,6 +4081,22 @@ async fn acts_from_a_dms_menu() {
         .await
         .unwrap();
     assert_eq!(discord.note(&dave_user).await.unwrap(), "Met at the jam");
+    // Discord is asked once; another client's change comes by the gateway.
+    let note_reads = || control(server, "GET", "/_control/note-reads", "");
+    assert_eq!(note_reads(), "1");
+    post_control(
+        server,
+        &format!("/_control/note-elsewhere?user={dave_user}&note=Owes+me"),
+        "",
+    );
+    timeout(WAIT, async {
+        while discord.note(&dave_user).await.unwrap() != "Owes me" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(note_reads(), "1");
     discord.ignore(&dave_user, true).await.unwrap();
     snapshot_where(&discord, |snapshot| {
         *snapshot.ignored == [dave_user.clone()]
@@ -3801,6 +4326,74 @@ async fn changes_notification_settings() {
     .await;
     mute_category(false).await;
     snapshot_where(&discord, |snapshot| !general_muted(snapshot)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn fetches_the_activity_feed_and_who_a_channel_may_show() {
+    let Fixture {
+        _fake,
+        discord,
+        server,
+        guild,
+        general,
+        bob,
+        ..
+    } = Fixture::start("activity_feed").await;
+    let feed = discord.activity_feed().await.unwrap();
+    assert_eq!(feed.refresh_token.as_deref(), Some("fake-feed-token"));
+    assert_eq!(feed.wait_ms, Some(300_000));
+    let titles: Vec<&str> = feed.entries.iter().map(|entry| &*entry.title).collect();
+    assert_eq!(
+        titles,
+        [
+            "Factorio",
+            "Marconi Union",
+            "Celeste",
+            "Factorio",
+            "Marconi Union",
+            "Nobody's game",
+        ],
+    );
+    assert!(feed.entries[0].live);
+    assert!(!feed.entries[2].live);
+    assert_eq!(feed.entries[3].hours, Some(13));
+    assert_eq!(feed.entries[4].tracks, Some(31));
+
+    // The second asks from where the first left off.
+    discord.activity_feed().await.unwrap();
+    let fetches = control(server, "GET", "/_control/activity-fetches", "");
+    assert_eq!(fetches, r#"[null,"fake-feed-token"]"#);
+
+    let mut live = discord.live();
+    post_control(server, "/_control/activity-stale", "");
+    let stale = live_where(&mut live, |event| match event {
+        Live::ActivityFeedStale { refresh_after_ms } => Some(refresh_after_ms),
+        _ => None,
+    })
+    .await;
+    assert_eq!(stale, Some(0));
+
+    let users: Vec<std::sync::Arc<str>> = feed
+        .entries
+        .iter()
+        .map(|entry| entry.author.clone())
+        .collect();
+    let people = discord.activity_people(&guild, &general, &users).await;
+    assert!(people.iter().any(|person| &*person.id == bob.as_str()));
+    assert!(
+        people
+            .iter()
+            .all(|person| &*person.id != "1400000000000000999"),
+        "someone in no server shared with the account stays out",
+    );
+    assert_eq!(
+        people
+            .iter()
+            .find(|person| &*person.id == bob.as_str())
+            .map(|person| &*person.name),
+        Some("Bob"),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5439,27 +6032,43 @@ async fn keeps_emoji_and_stickers_as_discords_client_does() {
     fn fields(name: &str) -> [(&str, &str); 3] {
         [("name", name), ("tags", "👋"), ("description", "")]
     }
+    // The server has three of its own to begin with, as a fake's do.
+    let seeded = discord.guild_stickers(guild).await.unwrap();
+    assert_eq!(
+        seeded
+            .iter()
+            .map(|sticker| sticker.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Wave", "Bounce", "Lottie"]
+    );
     discord
-        .create_sticker(guild, fields("Wave"), ("wave.png", "image/png", &png))
+        .create_sticker(guild, fields("Mine"), ("mine.png", "image/png", &png))
         .await
         .unwrap();
     let stickers = live_where(&mut live, |live| match live {
         Live::ServerStickers {
             guild: changed,
             stickers,
-        } if changed == guild && !stickers.is_empty() => Some(stickers),
+        } if changed == guild && stickers.iter().any(|sticker| sticker.name == "Mine") => {
+            Some(stickers)
+        }
         _ => None,
     })
     .await;
     // Only the list says who uploaded it.
-    assert_eq!(
-        (stickers[0].name.as_str(), stickers[0].user_id.as_deref()),
-        ("Wave", None)
-    );
+    let mine = stickers
+        .iter()
+        .find(|sticker| sticker.name == "Mine")
+        .expect("the new sticker lists");
+    assert_eq!(mine.user_id, None);
     let listed = discord.guild_stickers(guild).await.unwrap();
-    assert_eq!(listed[0].user.as_ref().unwrap().username, "alice");
-    assert_eq!((listed[0].format, listed[0].tags.as_str()), (1, "👋"));
-    let id = listed[0].id.clone();
+    let mine = listed
+        .iter()
+        .find(|sticker| sticker.name == "Mine")
+        .expect("the new sticker lists");
+    assert_eq!(mine.user.as_ref().unwrap().username, "alice");
+    assert_eq!((mine.format, mine.tags.as_str()), (1, "👋"));
+    let id = mine.id.clone();
     discord
         .edit_sticker(guild, &id, "Hello", "👋", "A hand waving")
         .await
@@ -5472,11 +6081,14 @@ async fn keeps_emoji_and_stickers_as_discords_client_does() {
         "a description of one character"
     );
     let listed = discord.guild_stickers(guild).await.unwrap();
-    assert_eq!(
-        (listed[0].name.as_str(), listed[0].description.as_str()),
-        ("Hello", "A hand waving")
-    );
-    for n in 1..5 {
+    let mine = listed
+        .iter()
+        .find(|sticker| sticker.name == "Hello")
+        .expect("the renamed sticker lists");
+    assert_eq!(mine.description, "A hand waving");
+    // Three seeded and this one leave one of the five slots, which a sixth
+    // sticker then can't have.
+    for n in 0..1 {
         let name = format!("Sticker {n}");
         discord
             .create_sticker(guild, fields(&name), ("s.png", "image/png", &png))
@@ -5495,6 +6107,116 @@ async fn keeps_emoji_and_stickers_as_discords_client_does() {
     discord.delete_sticker(guild, &id).await.unwrap();
     assert_eq!(discord.guild_stickers(guild).await.unwrap().len(), 4);
     post_control(server, "/_control/guild-reset", "");
+}
+
+/// The sticker picker's default packs, kept for the next start, and a sticker
+/// clicked sent as a message of its own; part of [`talks_to_the_fake_server`].
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts testing/fake_discord.ts with bun; run scripts/test-fake-discord"]
+async fn picks_the_stickers_of_the_default_packs() {
+    let Fixture {
+        _fake,
+        discord,
+        guild,
+        general,
+        ..
+    } = Fixture::start("picks_the_stickers_of_the_default_packs").await;
+    // Discord's default packs, as its client offers them.
+    let packs = discord.sticker_packs().await.unwrap();
+    let names: Vec<&str> = packs.iter().map(|pack| pack.name.as_str()).collect();
+    assert_eq!(names, ["Wumpus", "Animated"]);
+    let wumpus = &packs[0].stickers[0];
+    assert_eq!((wumpus.name.as_str(), wumpus.format), ("Wumpus Wave", 1));
+    assert!(
+        wumpus
+            .picture()
+            .ends_with("/stickers/1400000000000000330.png?size=96"),
+        "the picker's tiles are 96px: {}",
+        wumpus.picture()
+    );
+    assert_eq!(
+        packs[0].stickers[1].format,
+        yapfast_discord::ready::STICKER_GIF
+    );
+    assert!(
+        packs[0].stickers[1].picture().contains("/stickers/")
+            && packs[0].stickers[1].picture().ends_with(".gif?size=96"),
+        "a GIF sticker is the media proxy's"
+    );
+    let lottie = &packs[1].stickers[0];
+    assert!(yapfast_discord::ready::lottie_sticker(&lottie.picture()));
+
+    // Kept on disk by the app beside its account cache, which this test has
+    // none of; `cache`'s own tests read and write them.
+
+    // The server's own stickers come with the snapshot, for the picker to
+    // list above the packs, and GUILD_STICKERS_UPDATE keeps them current.
+    use base64::Engine;
+    let dot = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(dot)
+        .unwrap();
+    discord
+        .create_sticker(
+            &guild,
+            [("name", "Wave"), ("tags", "\u{1f44b}"), ("description", "")],
+            ("wave.png", "image/png", &png),
+        )
+        .await
+        .unwrap();
+    let server_stickers = |snapshot: &Snapshot| {
+        snapshot
+            .servers
+            .iter()
+            .find(|known| known.id == guild)
+            .is_some_and(|known| known.stickers.iter().any(|sticker| sticker.name == "Wave"))
+    };
+    let snapshot = snapshot_where(&discord, server_stickers).await;
+    // The picker lists them from there, as Discord's client reads them from
+    // READY, at the tiles' size.
+    let owned = &snapshot
+        .servers
+        .iter()
+        .find(|known| known.id == guild)
+        .unwrap()
+        .stickers;
+    let wave = owned
+        .iter()
+        .find(|sticker| sticker.name == "Wave")
+        .expect("the server's own stickers come, not only Discord's packs");
+    assert!(!wave.unavailable, "the server's boosts cover it");
+    assert!(
+        wave.picture().ends_with("?size=96"),
+        "the picker's tiles are 96px: {}",
+        wave.picture()
+    );
+    assert!(
+        owned
+            .iter()
+            .any(|sticker| sticker.format == yapfast_discord::ready::STICKER_GIF),
+        "the server's GIF sticker comes too"
+    );
+
+    // A sticker clicked is a message of the sticker alone, which the gateway
+    // shows.
+    let mut live = discord.live();
+    discord
+        .send_sticker(&guild, &general, &wumpus.id)
+        .await
+        .unwrap();
+    let sent = live_where(&mut live, |event| match event {
+        Live::Created(message) if !message.attachments.is_empty() => Some(message),
+        _ => None,
+    })
+    .await;
+    assert_eq!(sent.content, "");
+    assert_eq!(sent.attachments[0].shown, Shown::Sticker);
+    assert!(sent.attachments[0].url.contains(&wumpus.id));
+    // One Discord doesn't have isn't sent.
+    assert!(
+        discord.send_sticker(&guild, &general, "1").await.is_err(),
+        "a sticker that doesn't exist isn't sent"
+    );
 }
 
 /// Transfer Ownership and Delete Server, as the server's owner: by the code
@@ -5625,6 +6347,7 @@ async fn edits_the_main_profile_as_discords_client_does() {
         .save_main_profile(
             &serde_json::json!({"global_name": "Ally", "avatar": dot}),
             &serde_json::json!({"bio": "Hi, I'm **Ally**", "pronouns": "she/her", "accent_color": 0x5865f2}),
+            None,
         )
         .await
         .unwrap();
@@ -5646,7 +6369,11 @@ async fn edits_the_main_profile_as_discords_client_does() {
     assert_eq!(own.accent, Some(0x5865f2));
     assert!(
         discord
-            .save_main_profile(&serde_json::json!({}), &serde_json::json!({"banner": dot}))
+            .save_main_profile(
+                &serde_json::json!({}),
+                &serde_json::json!({"banner": dot}),
+                None,
+            )
             .await
             .is_err(),
         "a banner takes Nitro"
@@ -5657,6 +6384,7 @@ async fn edits_the_main_profile_as_discords_client_does() {
         .save_main_profile(
             &serde_json::json!({"global_name": "", "avatar": null}),
             &serde_json::json!({"accent_color": null}),
+            None,
         )
         .await
         .unwrap();
@@ -5674,6 +6402,28 @@ async fn edits_the_main_profile_as_discords_client_does() {
         (own.name.as_str(), own.avatar, own.accent),
         ("", None, None)
     );
+    // The server tag she wears goes to its own endpoint, and shows in the
+    // profile fetched next; none takes it off.
+    let empty = serde_json::json!({});
+    let me = discord.snapshots().borrow().user_id.clone().unwrap();
+    let tag = async || {
+        discord
+            .profile(yapfast_discord::ready::PRIVATE, &me, |_| {})
+            .await
+            .unwrap()
+            .tag
+            .map(|tag| tag.text)
+    };
+    discord
+        .save_main_profile(&empty, &empty, Some(Some(&fixture.guild)))
+        .await
+        .unwrap();
+    assert_eq!(tag().await.as_deref(), Some("CREW"));
+    discord
+        .save_main_profile(&empty, &empty, Some(None))
+        .await
+        .unwrap();
+    assert_eq!(tag().await, None);
     post_control(server, "/_control/profile-reset", "");
     snapshot_where(discord, renamed("Alice")).await;
 }

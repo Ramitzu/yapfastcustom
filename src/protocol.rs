@@ -49,6 +49,9 @@ use linux as platform;
 use none as platform;
 #[cfg(windows)]
 use windows as platform;
+// src/notify.rs registers Yapfast's toasts with it.
+#[cfg(windows)]
+pub(crate) use windows::set_string;
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod none {
@@ -183,11 +186,16 @@ mod windows {
     /// The registered command line, with the link last, after
     /// `--open-link`. Windows puts the link in as it comes, quotes
     /// included, so whatever it splits into follows the marker, where
-    /// Yapfast reads no option.
+    /// Yapfast reads no option. The program comes first, quoted as Windows
+    /// names one.
     fn command_line(command: &[String]) -> String {
         let mut line: Vec<String> = command
             .iter()
-            .map(|argument| crate::autostart::windows_argument(argument))
+            .enumerate()
+            .map(|(at, argument)| match at {
+                0 => crate::autostart::windows_program(argument),
+                _ => crate::autostart::windows_argument(argument),
+            })
             .collect();
         line.extend([crate::OPEN_LINK.to_owned(), "\"%1\"".to_owned()]);
         line.join(" ")
@@ -200,7 +208,7 @@ mod windows {
         command.contains("yapfast.exe") && command.contains("%1")
     }
 
-    fn set_string(key: &str, name: Option<&str>, value: &str) -> io::Result<()> {
+    pub(crate) fn set_string(key: &str, name: Option<&str>, value: &str) -> io::Result<()> {
         set_value(key, name, value, REG_SZ)
     }
 

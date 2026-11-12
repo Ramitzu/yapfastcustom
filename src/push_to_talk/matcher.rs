@@ -115,6 +115,13 @@ impl Matcher {
         }
     }
 
+    /// Whether the key is one of a push-to-talk binding's.
+    pub fn talks(&self, key: u32) -> bool {
+        self.bindings
+            .iter()
+            .any(|binding| binding.action == TALK && binding.keys.contains(&key))
+    }
+
     pub fn release(&mut self, mut emit: impl FnMut(usize, bool)) {
         let before = self.held();
         for binding in &mut self.bindings {
@@ -128,6 +135,18 @@ impl Matcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_push_to_talk_keys_talk() {
+        let matcher = Matcher::new(vec![
+            Binding::new(0, TALK, vec![29, 47]),
+            Binding::new(1, 2, vec![50]),
+        ]);
+        assert!(matcher.talks(47));
+        assert!(matcher.talks(29));
+        assert!(!matcher.talks(50));
+        assert!(!matcher.talks(48));
+    }
 
     #[test]
     fn a_chord_fires_once_and_rearms_after_any_component_is_released() {

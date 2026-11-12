@@ -2,9 +2,609 @@
 
 use super::*;
 
+use super::emoji_grid::{FETCH_ROWS, GRID_ROWS};
+
+/// The rows either side of those shown that the picker makes ready: their
+/// pictures are drawn and their custom emoji's fetched before a scroll brings
+/// them into sight, so a row arrives as it draws and never fills in. A screen
+/// either way, since the grid shows [`GRID_ROWS`] of them.
+///
+/// They're kept for as long as they're ready, and a row further off lets go of
+/// its own: three screens of pictures are 5 MiB on a display of twice the
+/// scale, against the 36 MiB the whole list would take.
+const READY_ROWS: usize = GRID_ROWS;
+
+/// The rows the picker makes ready, around those shown between `first` and
+/// `last`: a scroll into them finds them drawn.
+fn ready_rows(first: usize, last: usize) -> (usize, usize) {
+    (
+        first.saturating_sub(READY_ROWS),
+        last.saturating_add(READY_ROWS),
+    )
+}
+
+/// Fetches the pictures of the custom emoji in the rows [`FETCH_ROWS`] either
+/// side of those shown between `first` and `last` that have none yet, those
+/// this account may not use where it is looking too, as they show greyed. The
+/// picker brings the rest as it scrolls them in, since a server list can hold
+/// more emoji than fit in memory at once.
+fn fetch_shown_pictures(adapter: &mut Adapter, window: &YapfastWindow, first: usize, last: usize) {
+    let ids = custom_ids_to_fetch(&adapter.models.emoji_rows, first, last, FETCH_ROWS);
+    request_custom_pictures(adapter, window, &ids);
+}
+
+/// Lets go of the custom emoji pictures of the rows further than [`FETCH_ROWS`]
+/// from those shown between `first` and `last`: their cells', the copies kept
+/// to make cells, the downloads not yet come, and the application's. So scrolling through every server's emoji holds a few
+/// screens of them however far it goes, as Twemoji's do, and a row scrolled
+/// back to asks for them again, from the disk cache.
+fn let_go_of_far_emoji(adapter: &mut Adapter, window: &YapfastWindow, first: usize, last: usize) {
+    let rows = &adapter.models.emoji_rows;
+    let count = rows.row_count();
+    if count == 0 || first >= count {
+        return;
+    }
+    let (from, to) = (
+        first.saturating_sub(FETCH_ROWS),
+        last.saturating_add(FETCH_ROWS).min(count - 1),
+    );
+    let id = |key: &str| key.rsplit_once(':').map(|(_, id)| id.to_owned());
+    // The ids near, and those the rail's buttons show.
+    let mut near: HashSet<String> = HashSet::new();
+    for index in from..=to {
+        if let Some(row) = rows.row_data(index) {
+            near.extend(row.cells.iter().filter_map(|cell| id(&cell.key)));
+        }
+    }
+    near.extend(
+        adapter
+            .models
+            .emoji_sections
+            .iter()
+            .filter_map(|section| id(&section.icon.key)),
+    );
+    if let Some((held_from, held_to)) = adapter.emoji_grid.custom_held {
+        for index in held_from..=held_to.min(count - 1) {
+            if (from..=to).contains(&index) {
+                continue;
+            }
+            let Some(row) = rows.row_data(index) else {
+                continue;
+            };
+            for cell_index in 0..row.cells.row_count() {
+                let Some(cell) = row.cells.row_data(cell_index) else {
+                    continue;
+                };
+                if cell.picture.size().width > 0
+                    && id(&cell.key).is_some_and(|id| !near.contains(&id))
+                {
+                    row.cells.set_row_data(
+                        cell_index,
+                        EmojiCell {
+                            picture: Default::default(),
+                            ..cell
+                        },
+                    );
+                }
+            }
+        }
+    }
+    adapter.emoji_grid.custom_held = Some((from, to));
+    custom_emoji::forget_images_except(&near);
+    adapter.emoji_grid.wanted.retain(|id, _| near.contains(id));
+    // Pending downloads count too: on a fast scroll none may have completed
+    // yet. Waiting for a decoded-picture threshold let obsolete requests pile
+    // up, decoding what the picker had already scrolled past.
+    let keep: Vec<String> = adapter
+        .app
+        .emoji_by_id(&near.iter().map(String::as_str).collect())
+        .into_iter()
+        .map(|emoji| emoji.picture)
+        .collect();
+    adapter.action(window, Action::KeepEmojiPictures(keep));
+}
+
+/// Makes the rows shown between `first` and `last` and those around them
+/// ready: the custom emoji's pictures asked for three screens out, Twemoji's
+/// drawn a screen out, the animations of those near decoded, and the grid
+/// given what is in sight.
+fn prepare_emoji_rows(adapter: &mut Adapter, window: &YapfastWindow, first: usize, last: usize) {
+    let_go_of_far_emoji(adapter, window, first, last);
+    fetch_shown_pictures(adapter, window, first, last);
+    // Those already in memory, which no arrival brings, show now.
+    adapter.show_arrived_emoji();
+    let (from, to) = ready_rows(first, last);
+    fill_shown_glyphs(window, adapter, from, to);
+    want_shown_animations(adapter, window);
+    adapter.publish_emoji_grid();
+}
+
+/// Decodes the animations of the custom emoji in the rows ready around those
+/// shown, so the grid moves without waiting for a message to show them first.
+/// Called again as pictures arrive: an animation decodes from its picture, so
+/// one whose picture had not come yet when its row scrolled in starts then.
+pub(super) fn want_shown_animations(adapter: &mut Adapter, window: &YapfastWindow) {
+    let (first, last) = adapter.emoji_grid.shown;
+    let (first, last) = ready_rows(first, last);
+    let rows = &adapter.models.emoji_rows;
+    let count = rows.row_count();
+    if count == 0 || first >= count {
+        adapter
+            .animations
+            .also(std::iter::empty(), &adapter.app.state.pictures);
+        adapter.run_emoji_animations(window);
+        return;
+    }
+    let mut shown: HashSet<SharedString> = HashSet::new();
+    for index in first..=last.min(count - 1) {
+        if let Some(row) = rows.row_data(index) {
+            shown.extend(
+                row.cells
+                    .iter()
+                    .map(|cell| cell.key)
+                    .filter(|key| key.contains(':')),
+            );
+        }
+    }
+    // An empty set replaces the previous picker rows too, so scrolling into
+    // Unicode emoji stops work for the custom emoji left behind.
+    // Only those shown are made, by their ids, rather than every server's
+    // emoji at each scroll.
+    let ids: HashSet<&str> = shown
+        .iter()
+        .filter_map(|key| key.rsplit_once(':').map(|(_, id)| id))
+        .collect();
+    let jobs: Vec<(String, Option<char>, String)> = adapter
+        .app
+        .emoji_by_id(&ids)
+        .into_iter()
+        .filter(|emoji| emoji.animated)
+        .map(|emoji| {
+            (
+                emoji::custom_key(&emoji),
+                custom_emoji::glyph(&emoji.id),
+                emoji.picture,
+            )
+        })
+        .collect();
+    let pictures = &adapter.app.state.pictures;
+    adapter.animations.also(jobs, pictures);
+    // Picker actions and picture arrivals are deliberately quiet: they do
+    // not cause a full refresh to start the decoder or restart its timer.
+    adapter.run_emoji_animations(window);
+}
+
+/// The rail's own icons, which are unicode glyphs unless a server's icon or a
+/// custom emoji's picture came: Twemoji's, as its grid draws them, at the 32px
+/// the rail shows them.
+fn fill_rail_glyphs(window: &YapfastWindow, adapter: &Adapter) {
+    let scale = window.window().scale_factor();
+    let rail = &adapter.models.emoji_rail;
+    for index in 0..rail.row_count() {
+        let Some(section) = rail.row_data(index) else {
+            continue;
+        };
+        if section.glyph != SectionGlyph::None {
+            continue;
+        }
+        let icon = section.icon;
+        if icon.picture.size().width > 0 || icon.key.contains(':') || icon.glyph != icon.key {
+            continue;
+        }
+        if let Some(image) = crate::twemoji::picture(&icon.glyph, emoji::RAIL_GLYPH, scale) {
+            rail.set_row_data(
+                index,
+                RailSection {
+                    icon: EmojiCell {
+                        picture: image,
+                        ..icon
+                    },
+                    ..section
+                },
+            );
+        }
+    }
+}
+
+/// The icons of the picker's sections that came since the rail and the grid
+/// were built: a server's own, or, for one without, its first emoji's. The rail
+/// and the headings draw them then, as the sticker picker's do; until then a
+/// button is a quiet square.
+pub(super) fn fill_picker_icons(adapter: &Adapter) {
+    let rail = &adapter.models.emoji_rail;
+    let rows = &adapter.models.emoji_rows;
+    let sections = &adapter.models.emoji_sections;
+    for index in 0..sections.row_count() {
+        let Some(section) = sections.row_data(index) else {
+            continue;
+        };
+        // Matches have no headings, and the rail keeps the sections it jumps
+        // back to.
+        let came = if section.icon_url.is_empty() {
+            Some(section.icon.picture.clone()).filter(|picture| picture.size().width > 0)
+        } else {
+            adapter
+                .app
+                .state
+                .pictures
+                .get(section.icon_url.as_str())
+                .map(|source| picture(source))
+        };
+        let Some(came) = came else {
+            continue;
+        };
+        if let Some(button) = rail.row_data(index)
+            && button.name == section.icon.name
+            && button.icon.picture.size().width == 0
+        {
+            rail.set_row_data(
+                index,
+                RailSection {
+                    icon: EmojiCell {
+                        picture: came.clone(),
+                        ..button.icon
+                    },
+                    ..button
+                },
+            );
+        }
+        let row = section.heading.max(0) as usize;
+        if let Some(heading) = rows.row_data(row)
+            && heading.heading == section.icon.name
+            && heading.icon.size().width == 0
+        {
+            rows.set_row_data(
+                row,
+                EmojiRow {
+                    icon: came,
+                    ..heading
+                },
+            );
+        }
+    }
+}
+
+/// Asks for the pictures of the custom emoji with these ids, in their order,
+/// ahead of those asked for before, and keeps them wanted until they come.
+fn request_custom_pictures(adapter: &mut Adapter, window: &YapfastWindow, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut pictures: HashMap<String, String> = adapter
+        .app
+        .emoji_by_id(&ids.iter().map(String::as_str).collect())
+        .into_iter()
+        .map(|emoji| (emoji.id, emoji.picture))
+        .collect();
+    // Each is wanted until its picture comes, which then shows at once; see
+    // `show_emoji_pictures`.
+    let mut ordered = Vec::new();
+    for id in ids {
+        if let Some(url) = pictures.remove(id) {
+            adapter.emoji_grid.wanted.insert(id.clone(), url.clone());
+            ordered.push(url);
+        }
+    }
+    if !ordered.is_empty() {
+        adapter.action(window, Action::LoadPicturesFirst(ordered));
+    }
+}
+
+/// Gives the picker's grid the emoji it shows between `first` and `last` rows a
+/// picture each, Twemoji's, decoded once, so scrolling draws a bitmap.
+fn fill_shown_glyphs(window: &YapfastWindow, adapter: &mut Adapter, first: usize, last: usize) {
+    fill_rail_glyphs(window, adapter);
+    fill_picker_icons(adapter);
+    let scale = window.window().scale_factor();
+    let_go_of_far_glyphs(adapter, first, last);
+    let rows = &adapter.models.emoji_rows;
+    let count = rows.row_count();
+    if count == 0 || first >= count {
+        return;
+    }
+    for index in first..=last.min(count - 1) {
+        let Some(row) = rows.row_data(index) else {
+            continue;
+        };
+        for cell_index in 0..row.cells.row_count() {
+            let Some(cell) = row.cells.row_data(cell_index) else {
+                continue;
+            };
+            // A custom emoji draws its own picture, and a cell whose glyph is a
+            // name rather than an emoji has nothing to draw.
+            if cell.picture.size().width > 0 || cell.key.contains(':') || cell.glyph != cell.key {
+                continue;
+            }
+            // Twemoji's picture, as Discord's client draws emoji; the grid lists
+            // only emoji Twemoji has one for.
+            if let Some(image) = crate::twemoji::picture(&cell.glyph, emoji::GLYPH, scale) {
+                row.cells.set_row_data(
+                    cell_index,
+                    EmojiCell {
+                        picture: image,
+
+                        usable: true,
+                        ..cell
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Takes the pictures [`fill_shown_glyphs`] gave back from the rows it did not
+/// make ready: `first` and `last` are the rows it filled, and a row outside
+/// them lets go of its own. It looks only at the rows that may hold one, so a
+/// scroll costs what it moved past.
+fn let_go_of_far_glyphs(adapter: &mut Adapter, first: usize, last: usize) {
+    let (from, to) = adapter.emoji_rows_filled;
+    let rows = &adapter.models.emoji_rows;
+    let last = last.min(rows.row_count().saturating_sub(1));
+    for index in from..=to.min(rows.row_count().saturating_sub(1)) {
+        if (first..=last).contains(&index) {
+            continue;
+        }
+        let Some(row) = rows.row_data(index) else {
+            continue;
+        };
+        for cell_index in 0..row.cells.row_count() {
+            let Some(cell) = row.cells.row_data(cell_index) else {
+                continue;
+            };
+            // As in filling: a custom emoji's picture isn't this one's to take.
+            if cell.picture.size().width > 0 && !cell.key.contains(':') && cell.glyph == cell.key {
+                row.cells.set_row_data(
+                    cell_index,
+                    EmojiCell {
+                        picture: Default::default(),
+                        ..cell
+                    },
+                );
+            }
+        }
+    }
+    adapter.emoji_rows_filled = (first, last);
+}
+
+/// The ids of the custom emoji without a picture yet in the rows shown,
+/// `first` to `last`, and `around` rows either side, nearest first: those
+/// shown, then a row below and a row above in turn, as Discord's downloads go
+/// a few at a time. The picker asks for these as it shows them.
+pub(super) fn custom_ids_to_fetch(
+    rows: &VecModel<EmojiRow>,
+    first: usize,
+    last: usize,
+    around: usize,
+) -> Vec<String> {
+    let count = rows.row_count();
+    if count == 0 || first >= count {
+        return Vec::new();
+    }
+    let last = last.min(count - 1);
+    let mut order: Vec<usize> = (first..=last).collect();
+    for step in 1..=around {
+        if last + step < count {
+            order.push(last + step);
+        }
+        if let Some(above) = first.checked_sub(step) {
+            order.push(above);
+        }
+    }
+    let mut ids = Vec::new();
+    for index in order {
+        let Some(row) = rows.row_data(index) else {
+            continue;
+        };
+        // A custom emoji's reaction key is `name:id`; a Unicode one is the
+        // glyph itself.
+        ids.extend(
+            row.cells
+                .iter()
+                .filter(|cell| cell.picture.size().width == 0)
+                .filter_map(|cell| Some(cell.key.rsplit_once(':')?.1.to_owned())),
+        );
+    }
+    ids
+}
+
+thread_local! {
+    /// The Discord account's favourite emoji, by picker key, which the
+    /// picker's stars ask about as they draw.
+    static EMOJI_FAVORITES: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::default();
+}
+
+/// The picker's stars, from the Discord account's favourites: `favorites`,
+/// by picker key.
+fn show_emoji_stars(window: &YapfastWindow, favorites: &[(String, bool)]) {
+    EMOJI_FAVORITES.with_borrow_mut(|set| {
+        set.clear();
+        set.extend(favorites.iter().map(|(key, _)| key.clone()));
+    });
+    let global = window.global::<EmojiFavorites>();
+    global.set_revision(global.get_revision().wrapping_add(1));
+}
+
+/// Gives the picker's grid the emoji `query` finds, `columns` to a row, and
+/// fetches the pictures of the custom emoji it shows.
+fn show_emoji(adapter: &Rc<RefCell<Adapter>>, window: &YapfastWindow, query: &str, columns: usize) {
+    let mut adapter = adapter.borrow_mut();
+    let (rows, sections) = {
+        let custom = adapter.app.emoji_sets();
+        // Closing the picker let go of the images made from the pictures still
+        // kept, which won't arrive again.
+        custom_emoji::add_images(
+            custom
+                .iter()
+                .flat_map(|set| &set.emoji)
+                .filter_map(|emoji| super::refresh::arrived(&adapter.app.state, emoji)),
+        );
+        // With no query, the Discord account's favourites, then the emoji it
+        // uses most, or reacts with most for a reaction, as its other clients
+        // keep them, and those this device reacts with.
+        let (favorites, frequent) = if query.trim().trim_matches(':').is_empty() {
+            let by_id: HashMap<&str, &yapfast_core::chat::CustomEmoji> = custom
+                .iter()
+                .flat_map(|set| &set.emoji)
+                .map(|emoji| (emoji.id.as_str(), emoji))
+                .collect();
+            let lists = &adapter.app.state.discord_emojis;
+            let item = window.get_react_item();
+            let used = if item.is_empty() || item.starts_with("yapfast:") {
+                &lists.frequent
+            } else {
+                &lists.reactions
+            };
+            let mut frequent = emoji::discord_keys(used, &by_id);
+            for key in adapter.app.frequent_reactions(16) {
+                if !frequent.iter().any(|(known, _)| *known == key) {
+                    frequent.push((key, true));
+                }
+            }
+            (emoji::discord_keys(&lists.favorites, &by_id), frequent)
+        } else {
+            Default::default()
+        };
+        // A search lists no Favorites, and keeps the stars it had.
+        if query.trim().trim_matches(':').is_empty() {
+            show_emoji_stars(window, &favorites);
+        }
+        emoji::rows(query, &favorites, &frequent, &custom, columns, |set| {
+            let url = set.icon.clone()?;
+            let icon = adapter.app.state.pictures.get(&url)?;
+            Some((url, picture(icon)))
+        })
+    };
+    // The rail lists the same sections the grid has, at the rows they start
+    // and end at; matches have none, and it keeps those it jumps back to.
+    if !sections.is_empty() {
+        let rail: Vec<RailSection> = sections
+            .iter()
+            .map(|section| RailSection {
+                name: section.icon.name.clone(),
+                icon: section.icon.clone(),
+                // The sticker picker's clock, for the one heading both share.
+                glyph: emoji::section_glyph(section.icon.name.as_str()),
+                top: section.top,
+                end: section.end,
+            })
+            .collect();
+        update_model(&adapter.models.emoji_rail, rail);
+    }
+    // Each server's icon heads its emoji in the rail, and need not be on
+    // screen anywhere else, so the ones not in memory are asked for.
+    let wanted: Vec<String> = sections
+        .iter()
+        .map(|section| section.icon_url.to_string())
+        .filter(|url| !url.is_empty() && !adapter.app.state.pictures.contains_key(url))
+        .collect();
+    if !wanted.is_empty() {
+        adapter.action(window, Action::WantedPictures(wanted));
+    }
+    let grid_height = rows.last().map_or(0.0, |row| row.top + row.height);
+    update_model(&adapter.models.emoji_rows, rows);
+    window.set_emoji_grid_height(grid_height);
+    // The rows where the grid is scrolled to, its top for a grid built for a
+    // search, are made ready with those around them, so the first scroll finds
+    // them drawn.
+    let (first, last) = adapter.emoji_rows_in_sight();
+    adapter.emoji_rows_filled = ready_rows(first, last);
+    // The grid shares the width it shows at among these, so its cells need the
+    // count the rows were built with.
+    window.set_emoji_columns(columns as i32);
+    // Matches have no sections; the sidebar keeps those it jumps back to.
+    if !sections.is_empty() {
+        update_model(&adapter.models.emoji_sections, sections);
+    }
+    // A grid laid out again is made of new cells, and the custom emoji whose
+    // pictures this device already holds are drawn at once rather than waiting
+    // for one to arrive, which a drag of the picker's edge would not bring.
+    // Only the rows near those in sight hold their custom emoji's pictures;
+    // see `let_go_of_far_emoji`.
+    // A grid built again sweeps every row once, for what it made from
+    // pictures already kept.
+    let rows = adapter.models.emoji_rows.row_count();
+    adapter.emoji_grid.custom_held = (rows > 0).then(|| (0, rows - 1));
+    emoji::fill_pictures_in(
+        &adapter.models.emoji_rows,
+        first.saturating_sub(FETCH_ROWS),
+        last.saturating_add(FETCH_ROWS),
+    );
+    emoji::fill_section_pictures(&adapter.models.emoji_sections);
+    // The rail shows every section's icon at once, so the first emoji of each
+    // server without an icon of its own is asked for with the rows in sight.
+    let icons: Vec<String> = adapter
+        .models
+        .emoji_sections
+        .iter()
+        .filter(|section| section.icon_url.is_empty() && section.icon.picture.size().width == 0)
+        .filter_map(|section| Some(section.icon.key.rsplit_once(':')?.1.to_owned()))
+        .collect();
+    request_custom_pictures(&mut adapter, window, &icons);
+    prepare_emoji_rows(&mut adapter, window, first, last);
+    // The rest of the account's emoji go to the disk cache behind these, once
+    // a session, so a scroll reads them from there rather than Discord.
+    adapter.action(window, Action::CacheEmojiPictures);
+}
+
 pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapter>>) {
     super::games::bind(window, adapter);
     super::gifs::bind(window, adapter);
+    super::stickers::bind(window, adapter);
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_open_sticker(move |item, index| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut adapter = state.borrow_mut();
+            let item = item.to_string();
+            let index = index.max(0) as usize;
+            adapter.sticker_card = Some((item.clone(), index));
+            let card = messages::sticker_card(&adapter.app, &item, index);
+            let server = card.server.to_string();
+            window.set_sticker_card(card);
+            window.set_sticker_card_open(true);
+            if !server.is_empty() {
+                adapter.action(&window, Action::PreviewServer(server));
+            }
+        });
+    }
+    {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        window.on_emoji_favorite(move |key| {
+            let Some(window) = weak.upgrade() else { return };
+            // Discord's settings keep it by its id or its Discord name.
+            let Some(name) = emoji::discord_name(&key) else {
+                return;
+            };
+            state
+                .borrow_mut()
+                .action(&window, Action::FavoriteEmoji(name));
+            // The grid again, so its Favorites section and the stars follow;
+            // a search keeps its matches and shows the star alone.
+            let query = window.get_emoji_query();
+            if query.trim().trim_matches(':').is_empty() {
+                let columns = window.get_emoji_columns().max(1) as usize;
+                show_emoji(&state, &window, query.as_str(), columns);
+            } else {
+                let favorites = {
+                    let adapter = state.borrow();
+                    let custom = adapter.app.emoji_sets();
+                    let by_id: HashMap<&str, &yapfast_core::chat::CustomEmoji> = custom
+                        .iter()
+                        .flat_map(|set| &set.emoji)
+                        .map(|emoji| (emoji.id.as_str(), emoji))
+                        .collect();
+                    emoji::discord_keys(&adapter.app.state.discord_emojis.favorites, &by_id)
+                };
+                show_emoji_stars(&window, &favorites);
+            }
+        });
+    }
+    window
+        .global::<EmojiFavorites>()
+        .on_is_favorite(|key, _| EMOJI_FAVORITES.with_borrow(|set| set.contains(key.as_str())));
     super::polls::bind(window, adapter);
     super::call_link::bind(window, adapter);
     super::server_settings::bind(window, adapter);
@@ -20,6 +620,25 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     window
         .global::<PictureStore>()
         .on_picture(|url, _revision| avatar_picture(url.as_str()));
+    // An animated emoji's frame, by the name the picker knows it by; a still
+    // one has none and keeps its picture.
+    window
+        .global::<EmojiAnimations>()
+        .on_frame(|key, _revision| {
+            i_slint_core::yapfast_emoji::frame_of_key(key.as_str()).unwrap_or_default()
+        });
+    window
+        .global::<PictureStore>()
+        .on_animated(|url| animated_url(url.as_str()).into());
+    window
+        .global::<PictureStore>()
+        .on_frames(|url, _revision| avatar_animation(url.as_str()).0);
+    window
+        .global::<PictureStore>()
+        .on_delays(|url, _revision| avatar_animation(url.as_str()).1);
+    window
+        .global::<PictureStore>()
+        .on_plays(|url, _revision| picture_plays(url.as_str()));
     window.global::<PictureStore>().on_request(move |url| {
         if url.is_empty() {
             return;
@@ -217,6 +836,46 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    window.on_message_person(move |user| {
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::MessagePerson(user.into()));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_profile_tab_opened(move |page| {
+        use yapfast_core::application::ProfileTab;
+        // ProfileModal's pages: 0 Activity, 3 Board, 4 Wishlist; the mutual
+        // ones ask for nothing.
+        let tab = match page {
+            0 => ProfileTab::Activity,
+            3 => ProfileTab::Board,
+            4 => ProfileTab::Wishlist,
+            _ => return,
+        };
+        if let Some(window) = weak.upgrade() {
+            state
+                .borrow_mut()
+                .action(&window, Action::OpenProfileTab(tab));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_save_note(move |user, note| {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().action(
+                &window,
+                Action::SaveNote {
+                    user: user.into(),
+                    note: note.into(),
+                },
+            );
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
     window.on_befriend(move |user| {
         if let Some(window) = weak.upgrade() {
             state
@@ -255,6 +914,18 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 state
                     .borrow_mut()
                     .action(&window, Action::RequestJoinVoice(id));
+            }
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_start_video_call(move || {
+        if let Some(window) = weak.upgrade() {
+            let id = state.borrow().app.state.selected.clone();
+            if let Some(id) = id {
+                state
+                    .borrow_mut()
+                    .action(&window, Action::StartVideoCall(id));
             }
         }
     });
@@ -369,6 +1040,12 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     }
     {
         let adapter = adapter.clone();
+        window.on_may_create_channel(move |category| {
+            adapter.borrow().app.may_create_channel(&category)
+        });
+    }
+    {
+        let adapter = adapter.clone();
         // An empty category's heading names the category itself.
         window.on_category_of(move |room| {
             let app = &adapter.borrow().app;
@@ -433,6 +1110,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         });
     }
     bind_item!(on_request_delete, Action::RequestDelete);
+    bind_item!(on_delete_now, Action::DeleteNow);
     bind_item!(on_pin_message, Action::PinMessage);
     bind_item!(on_retry, Action::Retry);
     bind_item!(on_cancel_send, Action::CancelSend);
@@ -444,6 +1122,26 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     bind!(on_open_new_dm, Action::OpenNewDm);
     bind!(on_open_add_friend, Action::OpenAddFriend);
     bind!(on_open_requests, Action::OpenDmScreen(DmScreen::Requests));
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_inbox_opened(move || {
+            if let Some(window) = weak.upgrade() {
+                adapter.borrow_mut().refresh(&window);
+            }
+        });
+    }
+    {
+        let adapter = adapter.clone();
+        let weak = window.as_weak();
+        window.on_activity_clock(move || {
+            if let Some(window) = weak.upgrade() {
+                adapter.borrow_mut().refresh(&window);
+            }
+        });
+    }
+    bind!(on_go_back, Action::NavigateBack);
+    bind!(on_go_forward, Action::NavigateForward);
     bind!(on_open_friends, Action::OpenDmScreen(DmScreen::Friends));
     bind!(on_open_browse, Action::BrowseChannels);
     bind_item!(on_message_friend, Action::MessagePerson);
@@ -520,6 +1218,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     }
     bind!(on_close_channel, Action::CloseChannelDialog);
     bind!(on_edit_profile, Action::EditProfile);
+    bind!(on_account_opened, Action::LoadOwnProfile);
+    bind!(on_open_profile_wishlist, Action::OpenWishlist);
     bind!(on_undo_profile, Action::UndoProfileEdits);
     bind!(on_save_profile, Action::SaveProfile);
     bind!(on_close_profile_editor, Action::CloseProfileEditor);
@@ -534,11 +1234,135 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     {
         let adapter = adapter.clone();
         let weak = window.as_weak();
+        window.on_choose_server_tag({
+            let (adapter, weak) = (adapter.clone(), weak.clone());
+            move |server| {
+                if let Some(window) = weak.upgrade() {
+                    adapter
+                        .borrow_mut()
+                        .action(&window, Action::ChooseServerTag(server.to_string()));
+                }
+            }
+        });
+        window.on_edit_own_note({
+            let (adapter, weak) = (adapter.clone(), weak.clone());
+            move || {
+                if let Some(window) = weak.upgrade() {
+                    let user = adapter.borrow().app.state.discord_user.clone();
+                    if let Some(user) = user {
+                        adapter.borrow_mut().action(
+                            &window,
+                            Action::AskPerson {
+                                user,
+                                ask: yapfast_core::application::PersonAsk::Note,
+                            },
+                        );
+                    }
+                }
+            }
+        });
+        window.on_choose_name_style({
+            let (adapter, weak) = (adapter.clone(), weak.clone());
+            move |font, effect, colours| {
+                if let Some(window) = weak.upgrade() {
+                    adapter.borrow_mut().action(
+                        &window,
+                        Action::ChooseNameStyle {
+                            font: u8::try_from(font).unwrap_or(11),
+                            effect: u8::try_from(effect.max(1)).unwrap_or(1),
+                            colours: colours.to_string(),
+                        },
+                    );
+                }
+            }
+        });
+        // The name style window draws each candidate as names are drawn
+        // everywhere else, from its font, effect and colours as hex.
+        window
+            .global::<NameStyles>()
+            .on_row(|font, effect, key, text| {
+                let colours = key_colours(&key);
+                super::name_style::row(
+                    Some(&yapfast_core::chat::NameStyle::new(
+                        u8::try_from(font).unwrap_or(11),
+                        u8::try_from(effect.max(1)).unwrap_or(1),
+                        if colours.is_empty() {
+                            &[0xf0_f0_f2]
+                        } else {
+                            &colours
+                        },
+                    )),
+                    &text,
+                )
+            });
+        window.global::<NameStyles>().on_stripe(|key, index| {
+            let colours = key_colours(&key);
+            colours
+                .get(usize::try_from(index).unwrap_or(0) % colours.len().max(1))
+                .map_or_else(slint::Color::default, |rgb| {
+                    slint::Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, *rgb as u8)
+                })
+        });
+        window.global::<NameStyles>().on_contains(|text, query| {
+            text.to_lowercase()
+                .contains(query.trim().to_lowercase().as_str())
+        });
+        window.on_key_part(|key, index| {
+            key.split(',')
+                .nth(index.max(0) as usize)
+                .unwrap_or_default()
+                .into()
+        });
+        // Spread evenly over five stops, however many colours it has.
+        window.on_key_colour(|key, index| {
+            let colours: Vec<[f32; 3]> = key_colours(&key)
+                .into_iter()
+                .map(|rgb| {
+                    [
+                        (rgb >> 16 & 255) as f32,
+                        (rgb >> 8 & 255) as f32,
+                        (rgb & 255) as f32,
+                    ]
+                })
+                .collect();
+            let (Some(first), Some(last)) = (colours.first(), colours.last()) else {
+                return slint::Color::default();
+            };
+            let at = index.clamp(0, 4) as f32 / 4.0 * (colours.len() - 1) as f32;
+            let low = at.floor() as usize;
+            let (from, to) = (
+                colours.get(low).unwrap_or(first),
+                colours.get(low + 1).unwrap_or(last),
+            );
+            let part =
+                |channel: usize| (from[channel] + (to[channel] - from[channel]) * at.fract()) as u8;
+            slint::Color::from_rgb_u8(part(0), part(1), part(2))
+        });
+        window.on_format_hex(|colour| {
+            format!(
+                "{:02x}{:02x}{:02x}",
+                colour.red(),
+                colour.green(),
+                colour.blue()
+            )
+            .into()
+        });
+        window.on_parse_hex(|text| {
+            let hex = text.trim().trim_start_matches('#');
+            let value = (hex.len() == 6)
+                .then(|| u32::from_str_radix(hex, 16).ok())
+                .flatten();
+            value.map_or_else(slint::Color::default, |rgb| {
+                slint::Color::from_rgb_u8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+            })
+        });
         window.on_write_profile(move |field, text| {
             let field = match field {
                 0 => ProfileText::Name,
                 1 => ProfileText::Pronouns,
                 2 => ProfileText::Bio,
+                4 => ProfileText::ThemeTop,
+                5 => ProfileText::ThemeBottom,
                 _ => ProfileText::Colour,
             };
             if let Some(window) = weak.upgrade() {
@@ -863,34 +1687,71 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    // The emoji per row the grid last took, so a width that leaves the columns
+    // alone does not build it again.
+    let columns_shown: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+    let shown = columns_shown.clone();
     window.on_emoji_search(move |query| {
         let Some(window) = weak.upgrade() else { return };
+        let columns = emoji::columns(window.get_emoji_panel_width());
+        shown.set(columns);
+        // A grid built for a search starts at its top.
+        state.borrow_mut().emoji_grid.viewport.0 = 0.0;
+        show_emoji(&state, &window, &query, columns);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_emoji_reflow(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let columns = emoji::columns(window.get_emoji_panel_width());
+        // A closed picker has no grid to lay out, and builds it as it opens.
+        if columns == columns_shown.get() || state.borrow().models.emoji_rows.row_count() == 0 {
+            return;
+        }
+        columns_shown.set(columns);
+        // The grid keeps what is being searched for, laid out again, and the
+        // rows where it is scrolled to take their pictures: a wider grid puts
+        // emoji in them that were a row below the last time.
+        show_emoji(&state, &window, &window.get_emoji_query(), columns);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    // The grid went, and its next opening builds it again: its cells and their
+    // pictures can go, and those held for them, the custom emoji ones once there
+    // were more than a wide grid shows, since the disk cache has them. glibc would
+    // keep what that frees, so it's handed back once the grid's items have gone.
+    window.on_emoji_picker_closed(move || {
+        let Some(window) = weak.upgrade() else { return };
+        custom_emoji::forget_images();
+        crate::twemoji::forget();
         let mut adapter = state.borrow_mut();
-        let custom = adapter.app.usable_emoji();
-        // Opening the picker fetches the custom emoji's pictures.
-        if query.is_empty() {
-            let pictures = custom
-                .iter()
-                .flat_map(|set| &set.emoji)
-                .map(|emoji| emoji.picture.clone())
-                .take(MAX_PICKER_EMOJI)
-                .collect();
-            adapter.action(&window, Action::LoadPictures(pictures));
+        adapter.emoji_due.stop();
+        adapter.animations.hide_picker();
+        adapter.models.emoji_rows.set_vec(Vec::new());
+        adapter.models.emoji_sections.set_vec(Vec::new());
+        adapter.models.emoji_rail.set_vec(Vec::new());
+        adapter.emoji_rows_filled = (0, 0);
+        adapter.clear_emoji_grid();
+        adapter.action(&window, Action::UnloadEmojiPictures);
+        let_go_after_picker(&window);
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_emoji_scrolled_to(move |scrolled, height| {
+        let Some(window) = weak.upgrade() else { return };
+        let mut adapter = state.borrow_mut();
+        // The rows the grid shows, from where each row says it starts: a
+        // heading's row is tighter than one of emoji. A scroll within them
+        // asks for nothing again.
+        let before = adapter.emoji_grid.shown;
+        adapter.emoji_grid.viewport = (scrolled, height);
+        let (first, last) = adapter.emoji_rows_in_sight();
+        if before == (first, last) && adapter.models.emoji_tiles.row_count() > 0 {
+            return;
         }
-        let (rows, sections) = emoji::rows(
-            &query,
-            &adapter.app.frequent_reactions(16),
-            &custom,
-            |set| {
-                let icon = adapter.app.state.pictures.get(set.icon.as_deref()?)?;
-                Some(picture(icon))
-            },
-        );
-        update_model(&adapter.models.emoji_rows, rows);
-        // Matches have no sections; the sidebar keeps those it jumps back to.
-        if !sections.is_empty() {
-            update_model(&adapter.models.emoji_sections, sections);
-        }
+        // What the grid shows, and the rows around it made ready with it, so
+        // a row comes into sight drawn rather than making its picture then.
+        prepare_emoji_rows(&mut adapter, &window, first, last);
     });
     bind_item!(on_select_reaction, Action::ShowReactors);
     bind!(on_more_reactors, Action::MoreReactors);
@@ -944,16 +1805,27 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         adapter.layout.write(&adapter.root);
     });
     let state = adapter.clone();
+    let weak = window.as_weak();
     window.on_aside_resized(move |width| {
         let mut adapter = state.borrow_mut();
         adapter.layout.aside_width = Some(width);
         adapter.layout.write(&adapter.root);
+        // Its pictures and link previews fit the new width.
+        if let Some(window) = weak.upgrade()
+            && adapter.app.state.aside.is_some()
+        {
+            adapter.show_aside(&window);
+        }
     });
     let state = adapter.clone();
-    window.on_gif_picker_width_chosen(move |width| {
+    window.on_picker_width_chosen(move |width| {
         let mut adapter = state.borrow_mut();
-        adapter.layout.gif_picker_width = Some(width);
-        adapter.layout.write(&adapter.root);
+        if adapter.layout.picker_width == Some(width) {
+            return;
+        }
+        adapter.layout.picker_width = Some(width);
+        // Drags that end close together write the file once.
+        adapter.write_layout_soon();
     });
     let state = adapter.clone();
     window.on_member_list_toggled(move |shown| {
@@ -979,6 +1851,30 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         adapter.layout.write(&adapter.root);
         if let Some(window) = weak.upgrade() {
             adapter.action(&window, Action::ShowHiddenChannels(shown));
+        }
+    });
+    // Show more or Show less on a long message: only its own rows change,
+    // in the timeline and the thread beside it.
+    let state = adapter.clone();
+    window.on_fold_message(move |item, whole| {
+        let mut adapter = state.borrow_mut();
+        let key = messages::fold_key(&item);
+        if whole {
+            adapter.revealed.insert(key);
+        } else {
+            adapter.revealed.remove(&key);
+        }
+        let adapter = &mut *adapter;
+        for (model, rows) in [
+            (&adapter.models.messages, &mut adapter.rows),
+            (&adapter.models.aside_messages, &mut adapter.aside_rows),
+        ] {
+            for (index, row) in rows.iter_mut().enumerate() {
+                if row.item == item && row.expanded != whole {
+                    row.expanded = whole;
+                    model.set_row_data(index, row.clone());
+                }
+            }
         }
     });
     let state = adapter.clone();
@@ -1027,6 +1923,31 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             }
             return;
         }
+        // An emoji in a message's text opens its card, below it.
+        if let Some(target) = emoji_text::target(&link) {
+            let Some(window) = weak.upgrade() else { return };
+            if let Some(rect) = i_slint_core::yapfast_selection::clicked_link() {
+                window.invoke_anchor_link(
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                );
+            }
+            let mut adapter = state.borrow_mut();
+            let Adapter { app, pictures, .. } = &mut *adapter;
+            let card = messages::emoji_card_for(app, &target, pictures);
+            let server = card.server.to_string();
+            window.set_emoji_card(card);
+            window.set_emoji_card_open(true);
+            // Its server's card shows how many are online, which Discord is
+            // asked for and the card builds again with once it answers.
+            adapter.emoji_card = Some(target);
+            if !server.is_empty() {
+                adapter.action(&window, Action::PreviewServer(server));
+            }
+            return;
+        }
         // A mention opens the person's card, or the role's members, beside the
         // mention, or by the pointer when the link's place isn't known.
         let author = link
@@ -1048,6 +1969,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     Action::ShowProfile { user, large: false }
                 }
                 mention::Target::Role(role) => Action::ShowRole(role),
+                // Opens its chat; a voice channel's doesn't join the call.
+                mention::Target::Channel(room) => Action::Open(room),
                 // As in Discord's client, @everyone and @here open nothing.
                 mention::Target::Everyone => return,
             };
@@ -1178,12 +2101,19 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         let layout = &mut adapter.layout;
         layout.twelve_hour_clock = window.get_twelve_hour_clock();
         layout.clock_seconds = window.get_clock_seconds();
+        layout.date_format = Some(window.get_date_format()).filter(|&index| index >= 0);
+        layout.apply_date_format();
         layout.text_size = Some(window.get_text_size());
         layout.link_previews = Some(window.get_link_previews());
+        layout.boost_gems = Some(window.get_boost_gems());
         layout.reply_ping = Some(window.get_reply_ping_default());
         layout.strip_tracking = Some(window.get_strip_tracking());
+        layout.nameplates = Some(window.get_show_nameplates());
+        layout.collapse_long = window.get_collapse_long();
         layout.animate = chosen(&ANIMATES, window.get_animate());
         ANIMATE.set(layout.animate);
+        layout.read_cosmetics(&window);
+        let cosmetics = layout.cosmetics();
         show_motion(&window);
         layout.unmute_on_join = Some(window.get_unmute_on_join());
         layout.deafen_on_join = window.get_deafen_on_join();
@@ -1217,6 +2147,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         yapfast_core::stream_worker::set_hardware_encoding(window.get_gpu_encoding());
         layout.close_to_tray = Some(window.get_close_to_tray());
         layout.multiple_windows = window.get_multiple_windows();
+        layout.developer_mode = window.get_developer_mode();
         adapter.layout.write(&adapter.root);
         adapter.watch_talk_key(&window);
         let start = window.get_start_on_sign_in();
@@ -1243,8 +2174,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             (window.get_reply_ping_default(), window.get_strip_tracking());
         adapter.app.dispatch(Action::ReplyPing(reply_ping));
         adapter.app.dispatch(Action::StripTracking(strip_tracking));
+        adapter
+            .app
+            .dispatch(Action::HideNameplates(!window.get_show_nameplates()));
         adapter.restyle = true;
-        adapter.refresh(&window);
+        // It refreshes the window, and asks for what the profile switches
+        // may now show.
+        adapter.action(&window, Action::SetCosmetics(cosmetics));
     });
     let state = adapter.clone();
     let weak = window.as_weak();
@@ -1314,6 +2250,26 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 volumes.insert(person.into(), volume);
             }
             adapter.layout.write(&adapter.root);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_activity_cards_hidden_toggled(move |hidden| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.activity_cards_hidden = hidden;
+        adapter.layout.write(&adapter.root);
+        if let Some(window) = weak.upgrade() {
+            adapter.action(&window, Action::ActivityCardsHidden(hidden));
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
+    window.on_skip_call_prompt_toggled(move |skip| {
+        let mut adapter = state.borrow_mut();
+        adapter.layout.skip_call_prompt = skip;
+        adapter.layout.write(&adapter.root);
+        if let Some(window) = weak.upgrade() {
+            adapter.action(&window, Action::SkipCallPrompt(skip));
         }
     });
     let state = adapter.clone();
@@ -1558,6 +2514,13 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
     });
     let state = adapter.clone();
     let weak = window.as_weak();
+    window.on_open_call(move || {
+        if let Some(window) = weak.upgrade() {
+            state.borrow_mut().action(&window, Action::GoToCall);
+        }
+    });
+    let state = adapter.clone();
+    let weak = window.as_weak();
     window.on_open_chat(move |id| {
         if let Some(window) = weak.upgrade() {
             state
@@ -1583,66 +2546,23 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 .action(&window, Action::SelectRoom(id.into()));
         }
     });
-    let state = adapter.clone();
-    let weak = window.as_weak();
-    window.on_composer_caret(move |text, offset| {
-        let Some(window) = weak.upgrade() else { return };
-        // Choosing a suggestion moves the cursor while it's being handled.
-        let Ok(mut adapter) = state.try_borrow_mut() else {
-            return;
+    for aside in [false, true] {
+        let state = adapter.clone();
+        let weak = window.as_weak();
+        let caret = move |text: SharedString, offset: i32| {
+            let Some(window) = weak.upgrade() else { return };
+            // Choosing a suggestion moves the cursor while it's being handled.
+            let Ok(mut adapter) = state.try_borrow_mut() else {
+                return;
+            };
+            composer_caret(&mut adapter, &window, &text, offset, aside);
         };
-        // The cursor moves before the edit is reported; take the text first, so the
-        // refresh below doesn't put back the text before it.
-        if adapter.app.state.draft() != text.as_str() {
-            adapter.action(&window, Action::SetDraft(text.to_string()));
+        if aside {
+            window.on_aside_composer_caret(caret);
+        } else {
+            window.on_composer_caret(caret);
         }
-        let offset = usize::try_from(offset).ok();
-        adapter.caret = adapter.app.state.selected.clone().zip(offset);
-        // The `:name` word, unless its suggestions were closed.
-        let word = offset.and_then(|offset| emoji::query(&text, offset));
-        if word.is_none() {
-            adapter.emoji_dismissed = None;
-        }
-        let word = word
-            .filter(|(at, _)| adapter.emoji_dismissed != Some(*at))
-            .map(|(at, name)| (at, name.to_owned()));
-        if adapter.emoji_word != word {
-            adapter.emoji_word = word;
-            window.set_emoji_suggestion_index(0);
-            adapter.show_emoji_suggestions(&window);
-            // Custom emoji show their pictures once they arrive.
-            let wanted: Vec<String> = adapter
-                .app
-                .usable_emoji()
-                .into_iter()
-                .flat_map(|set| set.emoji)
-                .filter(|custom| {
-                    let key = emoji::custom_key(custom);
-                    !adapter.app.state.pictures.contains_key(&custom.picture)
-                        && adapter
-                            .models
-                            .emoji_suggestions
-                            .iter()
-                            .any(|cell| cell.key == key)
-                })
-                .map(|custom| custom.picture)
-                .collect();
-            if !wanted.is_empty() {
-                adapter.action(&window, Action::LoadPictures(wanted));
-            }
-        }
-        let found = offset.and_then(|offset| mention::query(&text, offset));
-        if found.is_none() {
-            adapter.mention_dismissed = None;
-        }
-        let found = found.filter(|(at, _)| adapter.mention_dismissed != Some(*at));
-        adapter.mention_at = found.map(|(at, _)| at);
-        let query = found.map(|(_, query)| query.to_owned());
-        if adapter.app.state.mention_query != query {
-            window.set_mention_index(0);
-            adapter.action(&window, Action::MentionQuery(query));
-        }
-    });
+    }
     let state = adapter.clone();
     let weak = window.as_weak();
     window.on_mention_chosen(move |index| {
@@ -1657,27 +2577,27 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                     .into_iter()
                     .nth(index)
             });
-            let (Some(chosen), Some(at), Some(query)) = (
+            let (Some(chosen), Some(at), Some((sigil, query))) = (
                 chosen,
                 adapter.mention_at,
                 adapter.app.state.mention_query.clone(),
             ) else {
                 return;
             };
-            let text = adapter.app.state.draft().to_owned();
+            let aside = adapter.suggesting_aside;
+            let text = adapter.composer_text(aside);
             let end = at + 1 + query.len();
-            if text.get(at..end) != Some(format!("@{query}").as_str()) {
+            if text.get(at..end) != Some(format!("{sigil}{query}").as_str()) {
                 return;
             }
-            let inserted = format!("@{} ", chosen.name);
+            let inserted = format!("{}{} ", chosen.sigil(), chosen.name);
             let text = format!("{}{inserted}{}", &text[..at], &text[end..]);
             adapter.mention_at = None;
             adapter.action(&window, Action::MentionQuery(None));
-            adapter.action(&window, Action::SetDraft(text));
-            at + inserted.len()
+            adapter.set_composer_text(&window, aside, text);
+            (aside, at + inserted.len())
         };
-        window.invoke_place_composer_caret(i32::try_from(caret).unwrap_or(i32::MAX));
-        window.invoke_focus_composer();
+        place_composer_caret(&window, caret);
     });
     let state = adapter.clone();
     let weak = window.as_weak();
@@ -1693,18 +2613,18 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             let (Some(chosen), Some((at, name))) = (chosen, word) else {
                 return;
             };
-            let text = adapter.app.state.draft().to_owned();
+            let aside = adapter.suggesting_aside;
+            let text = adapter.composer_text(aside);
             let end = at + 1 + name.len();
             if text.get(at..end) != Some(format!(":{name}").as_str()) {
                 return;
             }
             let inserted = format!("{} ", emoji::composer_text(&chosen.key));
             let text = format!("{}{inserted}{}", &text[..at], &text[end..]);
-            adapter.action(&window, Action::SetDraft(text));
-            at + inserted.len()
+            adapter.set_composer_text(&window, aside, text);
+            (aside, at + inserted.len())
         };
-        window.invoke_place_composer_caret(i32::try_from(caret).unwrap_or(i32::MAX));
-        window.invoke_focus_composer();
+        place_composer_caret(&window, caret);
     });
     let state = adapter.clone();
     let weak = window.as_weak();
@@ -1904,7 +2824,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
         }
     });
     #[cfg(feature = "discord")]
-    window.set_share_lists(yapfast_core::stream_worker::LISTS_SOURCES);
+    window.set_share_lists(!yapfast_core::stream_worker::portal_picks());
     #[cfg(feature = "discord")]
     let weak = window.as_weak();
     #[cfg(feature = "discord")]
@@ -1957,8 +2877,7 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 window.set_share_cameras(titles(&cameras));
                 // Where the system's dialog picks a screen or window, the
                 // menu's first choice asks it, before the cameras.
-                let dialog =
-                    (!yapfast_core::stream_worker::LISTS_SOURCES).then_some(Source::Screen);
+                let dialog = yapfast_core::stream_worker::portal_picks().then_some(Source::Screen);
                 SHAREABLE.with_borrow_mut(|shareable| {
                     *shareable = screens
                         .into_iter()
@@ -2595,6 +3514,93 @@ thread_local! {
     static SHAREABLE: RefCell<Vec<yapfast_core::stream_worker::Source>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Puts the cursor at a byte offset in the channel's composer, or the
+/// thread's beside it, and the keyboard there.
+fn place_composer_caret(window: &YapfastWindow, (aside, caret): (bool, usize)) {
+    let caret = i32::try_from(caret).unwrap_or(i32::MAX);
+    if aside {
+        window.invoke_place_aside_composer_caret(caret);
+    } else {
+        window.invoke_place_composer_caret(caret);
+        window.invoke_focus_composer();
+    }
+}
+
+/// The text and cursor of the channel's composer, or of the thread's beside
+/// it with `aside`: the `:name` and `@` or `#` words it suggests for.
+fn composer_caret(
+    adapter: &mut Adapter,
+    window: &YapfastWindow,
+    text: &str,
+    offset: i32,
+    aside: bool,
+) {
+    // The cursor moves before the edit is reported; take the text first, so the
+    // refresh below doesn't put back the text before it.
+    if aside {
+        if adapter.app.state.aside_draft() != text {
+            adapter.action(window, Action::SetAsideDraft(text.to_owned()));
+        }
+    } else if adapter.app.state.draft() != text {
+        adapter.action(window, Action::SetDraft(text.to_owned()));
+    }
+    let offset = usize::try_from(offset).ok();
+    if !aside {
+        adapter.caret = adapter.app.state.selected.clone().zip(offset);
+    }
+    // Suggestions follow the composer typed in last, as do what was closed.
+    if adapter.suggesting_aside != aside {
+        adapter.suggesting_aside = aside;
+        adapter.mention_dismissed = None;
+        adapter.emoji_dismissed = None;
+        window.set_suggesting_aside(aside);
+    }
+    // The `:name` word, unless its suggestions were closed.
+    let word = offset.and_then(|offset| emoji::query(text, offset));
+    if word.is_none() {
+        adapter.emoji_dismissed = None;
+    }
+    let word = word
+        .filter(|(at, _)| adapter.emoji_dismissed != Some(*at))
+        .map(|(at, name)| (at, name.to_owned()));
+    if adapter.emoji_word != word {
+        adapter.emoji_word = word;
+        window.set_emoji_suggestion_index(0);
+        adapter.show_emoji_suggestions(window);
+        // Custom emoji show their pictures once they arrive.
+        let wanted: Vec<String> = adapter
+            .app
+            .usable_emoji()
+            .into_iter()
+            .flat_map(|set| set.emoji)
+            .filter(|custom| {
+                let key = emoji::custom_key(custom);
+                !adapter.app.state.pictures.contains_key(&custom.picture)
+                    && adapter
+                        .models
+                        .emoji_suggestions
+                        .iter()
+                        .any(|cell| cell.key == key)
+            })
+            .map(|custom| custom.picture)
+            .collect();
+        if !wanted.is_empty() {
+            adapter.action(window, Action::LoadPictures(wanted));
+        }
+    }
+    let found = offset.and_then(|offset| mention::query(text, offset));
+    if found.is_none() {
+        adapter.mention_dismissed = None;
+    }
+    let found = found.filter(|(at, _, _)| adapter.mention_dismissed != Some(*at));
+    adapter.mention_at = found.map(|(at, _, _)| at);
+    let query = found.map(|(_, sigil, query)| (sigil, query.to_owned()));
+    if adapter.app.state.mention_query != query {
+        window.set_mention_index(0);
+        adapter.action(window, Action::MentionQuery(query));
+    }
+}
+
 /// Films with the chosen camera into the voice settings' preview, which is
 /// about 400 by 225 points.
 fn start_camera_test(adapter: &mut Adapter, window: &YapfastWindow) {
@@ -2720,6 +3726,13 @@ fn report_delay(last: &Cell<Option<std::time::Instant>>) -> Duration {
     });
     last.set(Some(now + delay));
     delay
+}
+
+/// A name style's colours, written as hex joined by commas.
+fn key_colours(key: &str) -> Vec<u32> {
+    key.split(',')
+        .filter_map(|hex| u32::from_str_radix(hex.trim().trim_start_matches('#'), 16).ok())
+        .collect()
 }
 
 #[cfg(test)]

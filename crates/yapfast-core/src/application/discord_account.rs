@@ -107,11 +107,13 @@ impl Application {
             loading: fetch,
             kept: false,
             note: None,
+            ..Default::default()
         });
         if fetch {
             vec![Effect::Backend(Command::Discord(DiscordCommand::Profile {
                 room,
                 user: person,
+                effect: self.state.cosmetics.effects,
             }))]
         } else {
             vec![]
@@ -274,9 +276,10 @@ impl Application {
                     text: format!(":{}:", emoji.name),
                     id: emoji.id.clone(),
                     animated: emoji.animated,
+                    usable: true,
                     picture: yapfast_discord::ready::custom_emoji(
                         &emoji.id,
-                        false,
+                        emoji.animated,
                         chat::EMOJI_PICTURE_SIZE,
                     ),
                 })
@@ -310,6 +313,9 @@ impl Application {
         {
             return vec![];
         }
+        if ask == PersonAsk::Call && self.state.skip_call_prompt {
+            return self.call_person(user);
+        }
         let friend = self.state.friends.iter().find(|friend| friend.id == user);
         // As their DM names them, or the open channel.
         let name = self
@@ -327,7 +333,7 @@ impl Application {
                 Some(friend) => Some(friend.nickname.clone().unwrap_or_default()),
                 None => return vec![],
             },
-            PersonAsk::Unfriend | PersonAsk::Block => Some(String::new()),
+            PersonAsk::Call | PersonAsk::Unfriend | PersonAsk::Block => Some(String::new()),
             PersonAsk::ServerNickname | PersonAsk::Timeout | PersonAsk::Kick | PersonAsk::Ban => {
                 return vec![];
             }
@@ -366,6 +372,10 @@ impl Application {
         let user = dialog.user.clone();
         let text = text.trim().to_owned();
         let command = match dialog.ask {
+            PersonAsk::Call => {
+                self.state.person_dialog = None;
+                return self.call_person(user);
+            }
             PersonAsk::Note => DiscordCommand::SetNote { user, note: text },
             PersonAsk::Nickname => DiscordCommand::SetNickname {
                 user,
@@ -404,6 +414,10 @@ impl Application {
         snapshot: Arc<yapfast_discord::service::Snapshot>,
     ) -> Vec<Effect> {
         self.state.discord_online = snapshot.status == yapfast_discord::service::Status::Online;
+        if let Some(account) = &snapshot.account {
+            self.state.account_username =
+                Some(account.username.clone()).filter(|name| !name.is_empty());
+        }
         // Without Matrix, the account is Discord's.
         #[cfg(not(feature = "matrix"))]
         {
@@ -412,6 +426,8 @@ impl Application {
             if let Some(account) = &snapshot.account {
                 self.state.account_name = Some(account.name.clone());
                 self.state.account_avatar = Some(account.avatar.clone());
+                self.state.account_decoration = account.decoration.clone();
+                self.state.account_nameplate = account.nameplate.clone().map(Into::into);
             }
             self.state.account_status = Some(match &snapshot.status {
                 Status::Online => "Online".into(),
@@ -444,6 +460,7 @@ impl Application {
                 .collect();
         }
         self.state.discord_ignored = snapshot.ignored.clone();
+        self.state.discord_names = Some(snapshot.names.clone());
         if changed(|a, b| Arc::ptr_eq(&a.friend_list, &b.friend_list)) {
             self.state.friends = snapshot
                 .friend_list
@@ -525,6 +542,24 @@ impl Application {
         if changed {
             self.state.category_changes = self.state.category_changes.wrapping_add(1);
         }
+        let emoji_changed = self.discord.as_ref().is_none_or(|earlier| {
+            snapshot.servers.len() != earlier.servers.len()
+                || snapshot
+                    .servers
+                    .iter()
+                    .zip(&earlier.servers)
+                    .any(|(now, then)| now.id != then.id || !Arc::ptr_eq(&now.emojis, &then.emojis))
+        });
+        let stickers_changed = self.discord.as_ref().is_none_or(|earlier| {
+            snapshot.servers.len() != earlier.servers.len()
+                || snapshot
+                    .servers
+                    .iter()
+                    .zip(&earlier.servers)
+                    .any(|(now, then)| {
+                        now.id != then.id || !Arc::ptr_eq(&now.stickers, &then.stickers)
+                    })
+        });
         self.discord = Some(snapshot);
         let mut effects = self.list_discord();
         self.refresh_browse();
@@ -534,7 +569,56 @@ impl Application {
         effects.extend(self.mark_aside_read());
         // Posts that came to the forum on screen want their first messages.
         effects.extend(self.ask_starters());
+        if emoji_changed {
+            self.emoji_cache_current = false;
+            effects.extend(self.prefetch_emoji());
+        }
+        effects.extend(self.prefetch_gifs());
+        effects.extend(self.prefetch_server_icons());
+        // The sticker picker's default packs, their pictures fetched ahead,
+        // so it opens at once.
+        effects.extend(self.load_sticker_packs());
+        // Every server's stickers come with the snapshot, as Discord's client
+        // reads them from READY: their pictures are fetched ahead as a list
+        // comes or changes, and an open picker lists what changed.
+        if stickers_changed {
+            if self.state.stickers.open {
+                self.follow_sticker_server();
+            }
+            effects.extend(self.prefetch_stickers());
+        }
+        effects.extend(self.ask_activity());
         effects
+    }
+
+    /// Fetches every server's icon into the disk cache ahead of the sticker
+    /// and emoji pickers, whose rails show them all: each is a small picture,
+    /// and asking for them as a picker opens leaves the rail blank meanwhile.
+    #[cfg(feature = "discord")]
+    fn prefetch_server_icons(&mut self) -> Option<Effect> {
+        let icons: Vec<String> = self
+            .discord
+            .as_ref()?
+            .servers
+            .iter()
+            .filter_map(|server| server.icon.clone())
+            .collect();
+        let icons: Vec<String> = icons
+            .into_iter()
+            .filter(|url| !url.is_empty() && self.server_icons_prefetched.insert(url.clone()))
+            .filter(|url| !yapfast_discord::cache::picture_is_kept(url))
+            .collect();
+        (!icons.is_empty()).then_some(Effect::Backend(Command::Discord(
+            DiscordCommand::PrefetchPictures(icons),
+        )))
+    }
+
+    /// Warms the account's custom emoji cache even if avatars or some emoji
+    /// were cached already. The URL set shared with the picker also catches
+    /// emoji added by a later snapshot without queuing the old ones again.
+    #[cfg(feature = "discord")]
+    fn prefetch_emoji(&mut self) -> Vec<Effect> {
+        self.cache_emoji_pictures()
     }
 
     /// Forgets the Discord account after it was unlinked.
@@ -543,6 +627,8 @@ impl Application {
         {
             self.discord = None;
             self.discord_index = discord::Index::default();
+            self.emoji_prefetched.clear();
+            self.emoji_cache_current = false;
         }
         self.state.discord_linked = false;
         self.state.discord_online = false;
@@ -550,6 +636,11 @@ impl Application {
         self.state.discord_friends = Arc::default();
         self.state.discord_blocked.clear();
         self.state.discord_ignored = Arc::default();
+        self.forget_activity_feed();
+        #[cfg(feature = "discord")]
+        {
+            self.state.discord_names = None;
+        }
         self.state.person_dialog = None;
         self.state.server_settings = None;
         self.state.channel_settings = None;

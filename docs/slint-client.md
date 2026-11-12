@@ -23,7 +23,7 @@ application model are in `yapfast-core`.
   UI](chat-ui.md#layout-and-look)), Lucide SVG icons, custom text fields, and
   window sizing from 1120×760 down to 800×560. Settings cover the window in
   sections: account, appearance (the [themes](themes.md)), voice and video,
-  messages (text size, clock and link previews), notifications, sounds, Discord
+  messages (text size, clock, link previews, folding long messages and boost gems), notifications, sounds, Discord
   and advanced (the renderer, closing to the tray), closed by its close button
   or Escape. Desktop notifications for DMs and mentions show while Yapfast
   isn't in front; clicking one opens the conversation. Closing the window
@@ -98,7 +98,7 @@ nix-shell --impure testing/display/shell.nix --run 'scripts/run-framework-isolat
 ```
 
 The Nix shells supply checksum-pinned native inputs. Linux uses the upstream
-Skia 0.153.3 archive. Windows builds the same pinned Skia source and
+Skia 0.157.0 archive. Windows builds the same pinned Skia source and
 dependencies with `/MT`, matching WebRTC's static release runtime; the [Windows
 guide](windows-beta.md) covers that build. Both libraries define
 `jpeg_natural_order`, so the Skia archive preparation privately renames that

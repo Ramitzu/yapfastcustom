@@ -1,7 +1,7 @@
 //! The push-to-talk key, held in any app: through the GlobalShortcuts portal
-//! on Wayland, XInput 2's raw key events on X11, and a low-level keyboard
-//! hook on Windows. Where none of these works, the key works while Yapfast's
-//! window has the focus, and settings say so. Each tells
+//! on Wayland, XInput 2's raw key events on X11, and a low-level keyboard or
+//! mouse hook on Windows. Where none of these works, the key works while
+//! Yapfast's window has the focus, and settings say so. Each tells
 //! [`yapfast_core::push_to_talk::hold`] when the key goes down or comes up.
 use std::sync::{
     Arc, LazyLock, Mutex,
@@ -299,9 +299,32 @@ impl Reach {
     }
 }
 
+/// Whether the window's latest key press was a push-to-talk key, while push
+/// to talk is on.
+static PRESSED_TALK_KEY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the key press Slint is handling is the push-to-talk key, which
+/// shouldn't also type into the composer.
+pub fn pressed_talk_key() -> bool {
+    PRESSED_TALK_KEY.load(Ordering::Relaxed)
+}
+
 /// Window events stand in where the desktop has no global listener, and on
 /// Windows for the keys typed into Yapfast itself, which its hook doesn't get.
 pub fn window_event(event: &WindowEvent) {
+    if let WindowEvent::KeyboardInput { event, .. } = event
+        && event.state == ElementState::Pressed
+    {
+        let talk = yapfast_core::push_to_talk::on()
+            && event.physical_key.to_scancode().is_some_and(|key| {
+                ENGINE
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .is_some_and(|engine| engine.matcher.talks(key))
+            });
+        PRESSED_TALK_KEY.store(talk, Ordering::Relaxed);
+    }
     let fallback = FOCUSED.load(Ordering::Relaxed);
     match event {
         WindowEvent::KeyboardInput {

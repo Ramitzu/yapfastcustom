@@ -206,7 +206,7 @@ impl AppState {
                 Relation::Stranger => choices.push(MenuChoice::AddFriend),
                 Relation::Incoming => choices.push(MenuChoice::AcceptFriend),
                 Relation::Outgoing => choices.push(MenuChoice::CancelFriendRequest),
-                Relation::Friend | Relation::Me => {}
+                Relation::Friend | Relation::Me | Relation::Bot => {}
             }
         }
         if !self.preview {
@@ -329,7 +329,7 @@ impl AppState {
             Relation::Stranger if !blocked => Some(MenuChoice::AddFriend),
             Relation::Incoming => Some(MenuChoice::AcceptFriend),
             Relation::Outgoing => Some(MenuChoice::CancelFriendRequest),
-            Relation::Stranger | Relation::Me => None,
+            Relation::Stranger | Relation::Me | Relation::Bot => None,
         };
         let ignore = if has(&self.discord_ignored) {
             MenuChoice::Unignore
@@ -493,6 +493,25 @@ impl Application {
         }
     }
 
+    /// Goes to the call this account is in, as the channel line of Discord's
+    /// voice panel does, unless it's what shows already: a voice channel's
+    /// chat counts, as it's beside the same call in Discord.
+    pub(super) fn go_to_call(&mut self) -> Vec<Effect> {
+        let state = &self.state;
+        let Some(id) = state.voice.room.clone().filter(|_| state.voice.active()) else {
+            return vec![];
+        };
+        let showing = state
+            .selected_room()
+            .is_some_and(|room| room.id == id && state.in_scope(room))
+            && state.dm_screen.is_none()
+            && state.browse.is_none();
+        if showing {
+            return vec![];
+        }
+        self.open(id, false)
+    }
+
     /// Switches the selected voice channel between its chat and its call.
     pub(super) fn show_voice_chat(&mut self, chat: bool) -> Vec<Effect> {
         match self.state.selected.clone() {
@@ -538,19 +557,32 @@ impl Application {
         }
     }
 
+    /// A click on a conversation in the list. Clicking a voice channel joins
+    /// it, or asks before leaving another call, and leaves what's on screen
+    /// as it is, as Discord's client does: the call shows in the voice dock
+    /// until the channel is clicked again, or the dock's channel name. A
+    /// voice channel whose chat mentions you opens on its chat as it joins,
+    /// as Discord's does, and one that can't be joined shows. Restoring a
+    /// selection, for example on navigation, never joins.
     pub(super) fn select_room(&mut self, id: String) -> Vec<Effect> {
-        let mut effects = self.select(id.clone());
-        // Clicking a voice channel joins it, or asks before leaving another
-        // call. Restoring a selection, for example on navigation, never joins.
-        let voice = self.state.selected.as_ref() == Some(&id)
-            && self
-                .state
-                .rooms
-                .iter()
-                .any(|room| room.id == id && room.voice);
-        if voice {
-            effects.extend(self.dispatch(Action::RequestJoinVoice(id)));
-        }
+        let voice = &self.state.voice;
+        let in_call = voice.active() && voice.room.as_ref() == Some(&id);
+        let joins = self
+            .state
+            .rooms
+            .iter()
+            .find(|room| room.id == id && room.voice && self.state.in_scope(room))
+            .filter(|_| !in_call && self.state.can_join_voice(&id))
+            .map(|room| room.mentions > 0 && room.voice_chat());
+        let Some(chat) = joins else {
+            return self.select(id);
+        };
+        let mut effects = if chat {
+            self.select_showing(id.clone(), true)
+        } else {
+            vec![]
+        };
+        effects.extend(self.dispatch(Action::RequestJoinVoice(id)));
         effects
     }
 
@@ -742,6 +774,9 @@ impl Application {
             .into_iter()
             .filter(|url| self.requested_pictures.insert(url.clone()))
             .collect();
+        for url in &wanted {
+            self.let_go_emoji.remove(url);
+        }
         if wanted.is_empty() || self.state.preview {
             vec![]
         } else {
@@ -749,6 +784,57 @@ impl Application {
                 wanted,
             )))]
         }
+    }
+
+    /// Asks for `urls` that aren't in memory, those already asked for too, so
+    /// the download of each moves ahead of what was asked for since.
+    pub(super) fn load_pictures_first(&mut self, urls: Vec<String>) -> Vec<Effect> {
+        let wanted: Vec<String> = urls
+            .into_iter()
+            .filter(|url| !url.is_empty() && !self.state.pictures.contains_key(url))
+            .collect();
+        if wanted.is_empty() || self.state.preview {
+            return vec![];
+        }
+        for url in &wanted {
+            self.let_go_emoji.remove(url);
+        }
+        self.requested_pictures.extend(wanted.iter().cloned());
+        vec![Effect::Backend(Command::Discord(DiscordCommand::Pictures(
+            wanted,
+        )))]
+    }
+
+    /// Steps back or forward through the conversations visited, to the next
+    /// one still there.
+    pub(super) fn walk_history(&mut self, back: bool) -> Vec<Effect> {
+        let state = &mut self.state;
+        let current = state.selected.clone();
+        let target = loop {
+            let stack = if back {
+                &mut state.nav_back
+            } else {
+                &mut state.nav_forward
+            };
+            let Some(id) = stack.pop() else {
+                return vec![];
+            };
+            if Some(&id) != current.as_ref() && state.rooms.iter().any(|room| room.id == id) {
+                break id;
+            }
+        };
+        if let Some(current) = current {
+            let other = if back {
+                &mut state.nav_forward
+            } else {
+                &mut state.nav_back
+            };
+            other.push(current);
+        }
+        state.nav_walking = true;
+        let effects = self.open(target, false);
+        self.state.nav_walking = false;
+        effects
     }
 
     pub(super) fn select(&mut self, id: String) -> Vec<Effect> {
@@ -767,6 +853,7 @@ impl Application {
                 .any(|room| room.id == id && self.state.in_scope(room));
         let mut effects = if changes { self.close_aside() } else { vec![] };
         effects.extend(self.show_room(id, chat));
+        effects.extend(self.ask_activity());
         effects
     }
 
@@ -801,6 +888,9 @@ impl Application {
         if self.state.selected.as_ref() != Some(&id) {
             self.state.places_used.visit(&id, crate::clock::now_ms());
         }
+        if !self.state.nav_walking {
+            self.state.record_visit(&id);
+        }
         self.state.selected = Some(id.clone());
         self.state.voice_chat = chat;
         self.state.confirm_delete = None;
@@ -824,6 +914,7 @@ impl Application {
         self.state.first_unread = None;
         self.state.caught_up = false;
         self.read_marker = read_marker.map(|marker| (marker, false));
+        self.divider_waits = false;
         self.state.seen = seen;
         self.placing_seen = true;
         self.state.notice = None;
@@ -944,6 +1035,7 @@ impl Application {
         self.focusing = false;
         self.state.first_unread = None;
         self.read_marker = None;
+        self.divider_waits = false;
         self.state.seen = None;
         self.placing_seen = false;
         self.state.notice = None;
