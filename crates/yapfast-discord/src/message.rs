@@ -3,6 +3,7 @@
 //! learned later show on messages already loaded.
 
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
@@ -2027,7 +2028,7 @@ impl Names {
     /// Discord Markdown for Yapfast: mentions, custom emoji and timestamps
     /// become text.
     pub fn render(&self, server: Option<&Server>, content: &str) -> String {
-        self.render_tags(server, content, |_, _, _| {})
+        self.render_tags(server, NO_SERVERS, content, |_, _, _| {})
     }
 
     /// [`Names::render`], with the users and roles the message mentions:
@@ -2039,8 +2040,21 @@ impl Names {
         server: Option<&Server>,
         content: &str,
     ) -> (String, Vec<Mention>) {
+        self.render_mentions_among(server, NO_SERVERS, content)
+    }
+
+    /// [`Names::render_mentions`], with `servers`, the account's, for a
+    /// channel outside the message's server, which shows with its server's
+    /// name, as Discord's client shows one in a DM. An app's command shows
+    /// as a slash and its name.
+    pub fn render_mentions_among(
+        &self,
+        server: Option<&Server>,
+        servers: &[impl Borrow<Server>],
+        content: &str,
+    ) -> (String, Vec<Mention>) {
         let mut mentions: Vec<Mention> = Vec::new();
-        let rendered = self.render_tags(server, content, |tag, at, text| {
+        let rendered = self.render_tags(server, servers, content, |tag, at, text| {
             let target = if tag == "@everyone" || tag == "@here" {
                 MentionTarget::Everyone
             } else if let Some(id) = tag.strip_prefix("@&") {
@@ -2048,11 +2062,20 @@ impl Names {
             } else if let Some(id) = tag.strip_prefix("@!").or_else(|| tag.strip_prefix('@')) {
                 MentionTarget::User(id.to_owned())
             } else if let Some(id) = tag.strip_prefix('#') {
-                // One the server doesn't list shows as `#channel`, and opens nothing.
-                if server.is_none_or(|server| server.channel_name(id).is_none()) {
-                    return;
+                // One no server of the account's lists shows as `#channel`,
+                // and opens nothing.
+                match channel_server(server, servers, id) {
+                    Some(found) if server.is_some_and(|server| server.id == found.id) => {
+                        MentionTarget::Channel(id.to_owned())
+                    }
+                    Some(found) => MentionTarget::ServerChannel {
+                        guild: found.id.clone(),
+                        channel: id.to_owned(),
+                    },
+                    None => return,
                 }
-                MentionTarget::Channel(id.to_owned())
+            } else if let Some(path) = tag.strip_prefix('/').and_then(command_path) {
+                MentionTarget::Command(path.to_owned())
             } else {
                 return;
             };
@@ -2078,6 +2101,7 @@ impl Names {
     fn render_tags(
         &self,
         server: Option<&Server>,
+        servers: &[impl Borrow<Server>],
         content: &str,
         mut rendered_tag: impl FnMut(&str, usize, &str),
     ) -> String {
@@ -2091,7 +2115,7 @@ impl Names {
                 break;
             };
             let tag = &rest[1..end];
-            match self.tag(server, guild, tag) {
+            match self.tag(server, servers, guild, tag) {
                 Some(text) => {
                     rendered_tag(tag, rendered.len(), &text);
                     rendered.push_str(&text);
@@ -2107,7 +2131,13 @@ impl Names {
         rendered
     }
 
-    fn tag(&self, server: Option<&Server>, guild: &str, tag: &str) -> Option<String> {
+    fn tag(
+        &self,
+        server: Option<&Server>,
+        servers: &[impl Borrow<Server>],
+        guild: &str,
+        tag: &str,
+    ) -> Option<String> {
         let digits = |id: &str| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
         if let Some(id) = tag.strip_prefix("@&") {
             digits(id).then(|| {
@@ -2120,10 +2150,25 @@ impl Names {
             digits(id).then(|| {
                 // Anyone who may start a thread names it, and the name
                 // shows inside others' Markdown: it's escaped to show as
-                // typed.
-                let name = server.and_then(|server| server.channel_name(id));
-                format!("#{}", escape_markdown(name.unwrap_or("channel")))
+                // typed. Another server's channel shows its server first.
+                match channel_server(server, servers, id) {
+                    Some(found) if server.is_none_or(|server| server.id != found.id) => format!(
+                        "{} › #{}",
+                        escape_markdown(&found.name),
+                        escape_markdown(found.channel_name(id).unwrap_or("channel"))
+                    ),
+                    found => format!(
+                        "#{}",
+                        escape_markdown(
+                            found
+                                .and_then(|found| found.channel_name(id))
+                                .unwrap_or("channel")
+                        )
+                    ),
+                }
             })
+        } else if let Some(path) = tag.strip_prefix('/').and_then(command_path) {
+            Some(format!("/{}", escape_markdown(path)))
         } else if let Some(emoji) = tag.strip_prefix("a:").or_else(|| tag.strip_prefix(':')) {
             let (name, id) = emoji.split_once(':')?;
             (digits(id) && !name.is_empty()).then(|| format!(":{name}:"))
@@ -2133,6 +2178,42 @@ impl Names {
             None
         }
     }
+}
+
+/// The server whose channel `id` is: the message's, else the first of
+/// `servers` that lists it.
+fn channel_server<'a>(
+    server: Option<&'a Server>,
+    servers: &'a [impl Borrow<Server>],
+    id: &str,
+) -> Option<&'a Server> {
+    server
+        .into_iter()
+        .chain(servers.iter().map(Borrow::borrow))
+        .find(|known| known.channel_name(id).is_some())
+}
+
+/// No servers but the message's, for [`Names::render_tags`].
+const NO_SERVERS: &[Server] = &[];
+
+/// A command mention's name, from `name:id` after its `</`: a command,
+/// a subcommand or a group's (`config set`), each word a name Discord
+/// takes for a command, and its id. See docs.discord.food's message
+/// formatting.
+fn command_path(tag: &str) -> Option<&str> {
+    let (path, id) = tag.rsplit_once(':')?;
+    let word = |word: &str| {
+        (1..=32).contains(&word.chars().count())
+            && word
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '\''))
+    };
+    let words = path.split(' ').count();
+    (!id.is_empty()
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && (1..=3).contains(&words)
+        && path.split(' ').all(word))
+    .then_some(path)
 }
 
 /// Pushes text outside tags onto `rendered`, telling `rendered_tag` of each
@@ -2179,6 +2260,10 @@ pub enum MentionTarget {
     Role(String),
     /// A channel of the server the message is in, by id.
     Channel(String),
+    /// A channel of another of the account's servers, by their ids.
+    ServerChannel { guild: String, channel: String },
+    /// An app's command, by its name and any subcommand's: `config set`.
+    Command(String),
     /// `@everyone` or `@here`.
     Everyone,
 }
@@ -3154,6 +3239,94 @@ mod tests {
         names.learn_member("10", &json!({"user_id": "2", "roles": ["30"]}));
         names.learn_member("10", &json!({"user_id": "3", "roles": ["31"]}));
         assert_eq!(names.members_with_role("10", "30"), ["2"]);
+    }
+
+    #[test]
+    fn renders_command_mentions_and_channels_of_other_servers() {
+        let names = Names::default();
+        let mention = |text: &str, target, at: &[usize]| Mention {
+            text: text.into(),
+            target,
+            at: at.to_vec(),
+        };
+        // An app's command, a subcommand and a group's, as Discord's client
+        // shows them: a slash and the name, without the id.
+        assert_eq!(
+            names.render_mentions(
+                None,
+                "run </bump:302050872383242240>, </config set:7> or </a b-c d_e:8>"
+            ),
+            (
+                "run /bump, /config set or /a b\\-c d\\_e".to_owned(),
+                vec![
+                    mention("/bump", MentionTarget::Command("bump".into()), &[4]),
+                    mention(
+                        "/config set",
+                        MentionTarget::Command("config set".into()),
+                        &[11]
+                    ),
+                    mention(
+                        "/a b\\-c d\\_e",
+                        MentionTarget::Command("a b-c d_e".into()),
+                        &[26]
+                    ),
+                ]
+            )
+        );
+        // Not a command: no id, a name Discord wouldn't take, or a tag
+        // that only looks like one.
+        assert_eq!(
+            names.render_mentions(None, "</bump> </:1> </bump:x> </a  b:1> </div>"),
+            (
+                "</bump> </:1> </bump:x> </a  b:1> </div>".to_owned(),
+                vec![]
+            )
+        );
+        // A channel of another server the account is in shows with its
+        // server, as Discord's client does in a DM, and opens there.
+        let aethino = Server {
+            id: "20".into(),
+            name: "Aethino".into(),
+            text_channels: vec![ready::Channel {
+                id: "21".into(),
+                name: "bump".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let home = Server {
+            id: "10".into(),
+            name: "Home".into(),
+            text_channels: vec![ready::Channel {
+                id: "11".into(),
+                name: "general".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let servers = [home.clone(), aethino];
+        let other = MentionTarget::ServerChannel {
+            guild: "20".into(),
+            channel: "21".into(),
+        };
+        assert_eq!(
+            names.render_mentions_among(None, &servers, "go to <#21>, not <#99>"),
+            (
+                "go to Aethino › #bump, not #channel".to_owned(),
+                vec![mention("Aethino › #bump", other.clone(), &[6])]
+            )
+        );
+        // The message's own server's channel needs no server name.
+        assert_eq!(
+            names.render_mentions_among(Some(&home), &servers, "<#11> <#21>"),
+            (
+                "#general Aethino › #bump".to_owned(),
+                vec![
+                    mention("#general", MentionTarget::Channel("11".into()), &[0]),
+                    mention("Aethino › #bump", other, &[9]),
+                ]
+            )
+        );
     }
 
     #[test]

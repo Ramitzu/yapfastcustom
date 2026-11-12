@@ -3641,6 +3641,18 @@ impl Discord {
         self.read_names().render_mentions(server, content)
     }
 
+    /// [`Discord::render_mentions`], finding a channel outside the
+    /// message's server among `servers`.
+    pub fn render_mentions_among(
+        &self,
+        server: Option<&Server>,
+        servers: &[MarkedServer],
+        content: &str,
+    ) -> (String, Vec<message::Mention>) {
+        self.read_names()
+            .render_mentions_among(server, servers, content)
+    }
+
     /// The members known to hold `role` in a server, by user id.
     pub fn members_with_role(&self, guild: &str, role: &str) -> Vec<String> {
         self.read_names().members_with_role(guild, role)

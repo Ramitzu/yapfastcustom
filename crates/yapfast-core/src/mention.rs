@@ -46,18 +46,22 @@ pub struct Mentioned {
 }
 
 /// Who a mention points at: a user, by Discord or Matrix id, a Discord role,
-/// a channel, by room id, or everyone, as Discord's `@everyone` and `@here` do.
+/// a channel, by room id, an app's command, by its name and any
+/// subcommand's (`config set`), or everyone, as Discord's `@everyone` and
+/// `@here` do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     User(String),
     Role(String),
     Channel(String),
+    Command(String),
     Everyone,
 }
 
 const USER_LINK: &str = "yapfast:user/";
 const ROLE_LINK: &str = "yapfast:role/";
 const CHANNEL_LINK: &str = "yapfast:channel/";
+const COMMAND_LINK: &str = "yapfast:command/";
 const EVERYONE_LINK: &str = "yapfast:everyone";
 const MATRIX_TO: &str = "https://matrix.to/#/";
 
@@ -68,6 +72,8 @@ pub fn link(target: &Target) -> String {
         Target::User(id) => format!("{USER_LINK}{id}"),
         Target::Role(id) => format!("{ROLE_LINK}{id}"),
         Target::Channel(room) => format!("{CHANNEL_LINK}{room}"),
+        // A subcommand's name has spaces, which a link can't.
+        Target::Command(name) => format!("{COMMAND_LINK}{}", name.replace(' ', "%20")),
         Target::Everyone => EVERYONE_LINK.to_owned(),
     }
 }
@@ -82,6 +88,9 @@ pub fn target(link: &str) -> Option<Target> {
     }
     if let Some(room) = link.strip_prefix(CHANNEL_LINK) {
         return Some(Target::Channel(room.to_owned()));
+    }
+    if let Some(name) = link.strip_prefix(COMMAND_LINK) {
+        return Some(Target::Command(name.replace("%20", " ")));
     }
     if link == EVERYONE_LINK {
         return Some(Target::Everyone);
@@ -132,9 +141,10 @@ pub fn linked(markdown: &str, mentions: &[Mentioned], link_color: u32) -> String
             continue;
         }
         // A name is shown as typed: one such as `[x](https://…)` would
-        // otherwise be a link of its own. A channel's comes escaped already.
+        // otherwise be a link of its own. A channel's and a command's come
+        // escaped already.
         let text = match mention.target {
-            Target::Channel(_) => mention.text.clone(),
+            Target::Channel(_) | Target::Command(_) => mention.text.clone(),
             _ => crate::links::escape_markdown(&mention.text),
         };
         let color = mention.color.unwrap_or(link_color) & 0xff_ffff;
@@ -149,11 +159,12 @@ pub fn linked(markdown: &str, mentions: &[Mentioned], link_color: u32) -> String
 }
 
 /// A message's `body` as its author would type it again, to edit: a channel's
-/// name is escaped where it shows, and would go out as text with its backslashes.
+/// or a command's name is escaped where it shows, and would go out as text
+/// with its backslashes.
 pub fn as_typed(body: &str, mentions: &[Mentioned]) -> String {
     let mut places: Vec<(usize, &str)> = mentions
         .iter()
-        .filter(|mention| matches!(mention.target, Target::Channel(_)))
+        .filter(|mention| matches!(mention.target, Target::Channel(_) | Target::Command(_)))
         .flat_map(|mention| {
             mention
                 .at
@@ -553,6 +564,23 @@ mod tests {
         assert_eq!(
             linked("see #off\\-topic", &mentions, 0x112233),
             "see <font color=\"#112233\">[#off\\-topic](<yapfast:channel/discord:1:2>)</font>"
+        );
+    }
+
+    #[test]
+    fn a_commands_mention_names_it_for_the_composer() {
+        let target = Target::Command("config set".into());
+        assert_eq!(link(&target), "yapfast:command/config%20set");
+        assert_eq!(super::target(&link(&target)), Some(target.clone()));
+        let mentions = [Mentioned {
+            text: "/config set".into(),
+            target,
+            color: None,
+            at: vec![4],
+        }];
+        assert_eq!(
+            linked("run /config set", &mentions, 0x112233),
+            "run <font color=\"#112233\">[/config set](<yapfast:command/config%20set>)</font>"
         );
     }
 

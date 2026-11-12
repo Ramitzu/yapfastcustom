@@ -1434,6 +1434,7 @@ fn embed_fields_share_rows_three_inline_at_a_time() {
     let field = |name: &str, inline| EmbedField {
         name: name.into(),
         value: String::new(),
+        mentions: vec![],
         inline,
     };
     let rows = field_rows(&[
@@ -9039,6 +9040,76 @@ fn a_mention_in_a_quote_still_links() {
 }
 
 #[test]
+fn an_embeds_mentions_link_as_a_messages_do() {
+    use yapfast_core::mention::{Mentioned, Target};
+    i_slint_backend_testing::init_no_event_loop();
+    // A bot's reminder: a channel of another server, and an app's command.
+    let description = "Head over to Aethino › #bump and run:
+
+**/bump**";
+    let channel = Mentioned {
+        text: "Aethino › #bump".into(),
+        target: Target::Channel("discord:20:21".into()),
+        color: None,
+        at: vec![description.find("Aethino").unwrap()],
+    };
+    let command = Mentioned {
+        text: "/bump".into(),
+        target: Target::Command("bump".into()),
+        color: None,
+        at: vec![description.find("/bump").unwrap()],
+    };
+    let embed = |mentions: Vec<Mentioned>, field_mentions: Vec<Mentioned>| {
+        let message = ChatMessage {
+            embeds: vec![yapfast_core::chat::Embed {
+                description: description.into(),
+                mentions,
+                fields: vec![yapfast_core::chat::EmbedField {
+                    name: "Where".into(),
+                    value: "> /bump".into(),
+                    mentions: field_mentions,
+                    inline: false,
+                }],
+                ..Default::default()
+            }],
+            ..formatted("")
+        };
+        message_row_plain(&message).embeds.row_data(0).unwrap()
+    };
+    let plain = embed(vec![], vec![]);
+    let linked = embed(
+        vec![channel, command.clone()],
+        vec![Mentioned {
+            at: vec![2],
+            ..command
+        }],
+    );
+    assert!(plain.description != linked.description, "the mentions link");
+    assert_eq!(
+        i_slint_core::yapfast_selection::plain(&linked.description),
+        i_slint_core::yapfast_selection::plain(&plain.description),
+        "and read as they did"
+    );
+    let value = |card: &EmbedCard| {
+        card.field_rows
+            .row_data(0)
+            .unwrap()
+            .fields
+            .row_data(0)
+            .unwrap()
+            .value_blocks
+            .row_data(0)
+            .unwrap()
+            .text
+    };
+    assert!(value(&plain) != value(&linked), "a field's block links too");
+    assert_eq!(
+        i_slint_core::yapfast_selection::plain(&value(&linked)),
+        "/bump"
+    );
+}
+
+#[test]
 fn spoilers_count_on_across_blocks() {
     i_slint_backend_testing::init_no_event_loop();
     let message = ChatMessage {
@@ -9067,11 +9138,13 @@ fn an_embed_shows_headings_and_code_in_its_description_and_fields() {
                 yapfast_core::chat::EmbedField {
                     name: "Plain".into(),
                     value: "just **text**".into(),
+                    mentions: vec![],
                     inline: false,
                 },
                 yapfast_core::chat::EmbedField {
                     name: "Quoted".into(),
                     value: "> said".into(),
+                    mentions: vec![],
                     inline: false,
                 },
             ],

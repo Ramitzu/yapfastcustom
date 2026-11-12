@@ -1784,6 +1784,8 @@ pub struct Embed {
     pub url: String,
     /// Markdown.
     pub description: String,
+    /// Who and what the description mentions, as a message's body's do.
+    pub mentions: Vec<crate::mention::Mentioned>,
     pub fields: Vec<EmbedField>,
     pub footer: String,
     /// Its large picture is a video's poster, which opens `url`.
@@ -1795,6 +1797,8 @@ pub struct EmbedField {
     pub name: String,
     /// Markdown.
     pub value: String,
+    /// Who and what the value mentions.
+    pub mentions: Vec<crate::mention::Mentioned>,
     /// Shares a row with the inline fields beside it.
     pub inline: bool,
 }

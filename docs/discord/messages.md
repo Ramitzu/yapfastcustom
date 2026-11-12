@@ -244,7 +244,8 @@ Yapfast is back, rather than showing an error.
   moment after sending, and the preview arrives in a message update. A card
   shows the site, author, title, description, fields and footer behind a bar
   of its colour, with its picture large for articles and videos and small
-  beside the text otherwise. A video the media proxy has (`video.proxy_url`)
+  beside the text otherwise. Mentions in its description and fields link
+  as a message's do. A video the media proxy has (`video.proxy_url`)
   plays in place, as an attached one does, under the card's thumbnail as its
   poster, whatever the card's type: vxtwitter's posts come as `rich` cards
   with one. Others, such as YouTube's, open in the browser. Other pictures open in the image viewer, where a right click on the picture
@@ -515,7 +516,15 @@ Yapfast is back, rather than showing an error.
   of channels whose names differ only in case, the one written so, and of two
   written alike, the first listed. A `<#id>` of a channel in the message's
   server shows as a mention, and clicking it opens the channel, a voice
-  channel's chat without joining its call. Any other shows as `#channel`.
+  channel's chat without joining its call. One of another server the
+  account is in shows with that server's name first, `Aethino › #bump`, as
+  Discord's client shows one in a DM, and opens there. Any other shows as
+  `#channel`.
+- An app's command mention, `</name:id>` (or a subcommand's,
+  `</name sub:id>`; docs.discord.food, "Message Formatting"), shows as
+  `/name` on a mention's fill. Clicking it writes the command in the
+  composer for the `/` picker, as the command an app's answer names does,
+  where the composer takes text; see [Apps' commands](#apps-commands).
 - Who else is typing shows above the composer, for ten seconds after Discord
   last said so or until their message arrives. Writing tells Discord Alice is
   typing, at most every eight seconds, unless a setting turns it off.

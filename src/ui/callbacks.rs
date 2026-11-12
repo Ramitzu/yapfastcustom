@@ -2090,6 +2090,17 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
             .map(|user| mention::Target::User(user.to_owned()));
         if let Some(target) = author.or_else(|| mention::target(&link)) {
             let Some(window) = weak.upgrade() else { return };
+            // An app's command is written in the composer for its picker,
+            // as Discord's client does, and as the command an app's
+            // answer names is.
+            if let mention::Target::Command(name) = target {
+                if window.get_composer_enabled() {
+                    state.borrow_mut().action(&window, Action::SlashQuery(name));
+                    window.invoke_place_composer_caret(1_000_000);
+                    window.invoke_focus_composer();
+                }
+                return;
+            }
             if let Some(rect) = i_slint_core::yapfast_selection::clicked_link() {
                 window.invoke_anchor_link(
                     rect.origin.x,
@@ -2106,6 +2117,8 @@ pub(super) fn bind_callbacks(window: &YapfastWindow, adapter: &Rc<RefCell<Adapte
                 mention::Target::Role(role) => Action::ShowRole(role),
                 // Opens its chat; a voice channel's doesn't join the call.
                 mention::Target::Channel(room) => Action::Open(room),
+                // Written in the composer above.
+                mention::Target::Command(_) => return,
                 // As in Discord's client, @everyone and @here open nothing.
                 mention::Target::Everyone => return,
             };

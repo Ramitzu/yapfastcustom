@@ -104,6 +104,12 @@ impl Deref for MarkedServer {
     }
 }
 
+impl std::borrow::Borrow<Server> for MarkedServer {
+    fn borrow(&self) -> &Server {
+        &self.server
+    }
+}
+
 /// A server with no marks: those a cache from before them reads as.
 impl From<Arc<Server>> for MarkedServer {
     fn from(server: Arc<Server>) -> Self {

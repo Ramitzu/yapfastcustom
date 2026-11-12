@@ -508,7 +508,15 @@ pub(super) fn rendered(
     server: Option<&yapfast_discord::ready::Server>,
     content: &str,
 ) -> (String, Vec<Mentioned>) {
-    let (body, mentions) = discord.render_mentions(server, content);
+    // A channel outside the message's server is looked for in the others,
+    // as in a DM: only when there's a channel to find.
+    let snapshot = content
+        .contains("<#")
+        .then(|| discord.snapshots().borrow().clone());
+    let servers = snapshot
+        .as_ref()
+        .map_or(&[][..], |snapshot| snapshot.servers.as_slice());
+    let (body, mentions) = discord.render_mentions_among(server, servers, content);
     let mentions = mentions
         .into_iter()
         .map(|mention| {
@@ -528,6 +536,10 @@ pub(super) fn rendered(
                     let guild = server.map_or("", |server| server.id.as_str());
                     (Target::Channel(discord::room_id(guild, &id)), None)
                 }
+                MentionTarget::ServerChannel { guild, channel } => {
+                    (Target::Channel(discord::room_id(&guild, &channel)), None)
+                }
+                MentionTarget::Command(name) => (Target::Command(name), None),
                 MentionTarget::Everyone => (Target::Everyone, None),
             };
             Mentioned {
@@ -844,31 +856,38 @@ pub(super) fn chat_card(
     }
 }
 
-/// An embed as Yapfast shows it, its mentions written as names.
+/// An embed as Yapfast shows it, its mentions written as names and kept,
+/// as a message's are, so they open what they mention.
 pub(super) fn chat_embed(
     discord: &Discord,
     server: Option<&yapfast_discord::ready::Server>,
     embed: &yapfast_discord::embed::Embed,
 ) -> Embed {
     let text = |text: &Option<String>| text.clone().unwrap_or_default();
+    let (description, mentions) = embed
+        .description
+        .as_deref()
+        .map(|description| rendered(discord, server, description))
+        .unwrap_or_default();
     Embed {
         color: embed.color,
         provider: text(&embed.provider),
         author: text(&embed.author),
         title: text(&embed.title),
         url: text(&embed.url),
-        description: embed
-            .description
-            .as_deref()
-            .map(|description| discord.render(server, description))
-            .unwrap_or_default(),
+        description,
+        mentions,
         fields: embed
             .fields
             .iter()
-            .map(|field| EmbedField {
-                name: field.name.clone(),
-                value: discord.render(server, &field.value),
-                inline: field.inline,
+            .map(|field| {
+                let (value, mentions) = rendered(discord, server, &field.value);
+                EmbedField {
+                    name: field.name.clone(),
+                    value,
+                    mentions,
+                    inline: field.inline,
+                }
             })
             .collect(),
         footer: text(&embed.footer),

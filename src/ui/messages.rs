@@ -216,6 +216,49 @@ fn with_mentions(body: &str, mentions: &[yapfast_core::mention::Mentioned]) -> S
     mention::linked(body, mentions, theme::mention_color())
 }
 
+/// [`markdown`], with the mentions an embed's description or a field's
+/// value has linked, as a message's body's are.
+fn mentioned_markdown(
+    body: &str,
+    mentions: &[yapfast_core::mention::Mentioned],
+) -> slint::StyledText {
+    if mentions.is_empty() {
+        return markdown(body);
+    }
+    styled_or(&emoji_text::text(&with_mentions(body, mentions)), body)
+}
+
+/// [`markdown_blocks`], with each block's mentions linked, as
+/// [`mentioned_markdown`] links them.
+fn mentioned_blocks(
+    markdown: &str,
+    mentions: &[yapfast_core::mention::Mentioned],
+) -> ModelRc<TextBlock> {
+    if mentions.is_empty() {
+        return markdown_blocks(markdown);
+    }
+    blocks_of(markdown, |block, text| {
+        let mentions: Vec<_> = mentions
+            .iter()
+            .filter_map(|mention| {
+                let at: Vec<usize> = mention
+                    .at
+                    .iter()
+                    .filter_map(|&at| block.offset(at, mention.text.len()))
+                    .collect();
+                (!at.is_empty()).then(|| yapfast_core::mention::Mentioned {
+                    at,
+                    ..mention.clone()
+                })
+            })
+            .collect();
+        with_mentions(text, &mentions)
+    })
+    .map_or_else(ModelRc::default, |blocks| {
+        ModelRc::new(VecModel::from(blocks))
+    })
+}
+
 /// Markdown as styled text, with web addresses linked. Slint's Markdown
 /// subset rejects some syntax, such as headings; those show as typed,
 /// keeping their links.
@@ -392,13 +435,13 @@ pub(super) fn field_rows(fields: &[EmbedField]) -> ModelRc<EmbedFieldRow> {
     let mut rows: Vec<Vec<yapfast_ui::EmbedField>> = Vec::new();
     let mut open = false;
     for field in fields {
-        let value_blocks = markdown_blocks(&field.value);
+        let value_blocks = mentioned_blocks(&field.value, &field.mentions);
         let cell = yapfast_ui::EmbedField {
             name: bold(&field.name),
             value: if value_blocks.row_count() > 0 {
                 slint::StyledText::default()
             } else {
-                markdown(&field.value)
+                mentioned_markdown(&field.value, &field.mentions)
             },
             value_blocks,
         };
@@ -590,7 +633,7 @@ pub(super) fn message_row_within(
             });
             let (images, gallery_width, gallery_height) =
                 laid_out(&previews(Placement::Embed(index)), &covered, room);
-            let description_blocks = markdown_blocks(&embed.description);
+            let description_blocks = mentioned_blocks(&embed.description, &embed.mentions);
             EmbedCard {
                 color: role_color(embed.color),
                 has_color: embed.color.is_some(),
@@ -604,7 +647,7 @@ pub(super) fn message_row_within(
                 description: if description_blocks.row_count() > 0 {
                     slint::StyledText::default()
                 } else {
-                    markdown(&embed.description)
+                    mentioned_markdown(&embed.description, &embed.mentions)
                 },
                 has_description: !embed.description.is_empty(),
                 description_blocks,
