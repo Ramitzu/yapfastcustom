@@ -201,9 +201,6 @@ impl Shell {
         });
         let mut adapter = self.adapter.borrow_mut();
         placement::moved(&mut adapter, &window);
-        window.set_talk_recording(false);
-        window.set_settings_open(false);
-        adapter.watch_talk_key(&window);
         adapter.detach();
         drop(adapter);
         // A shown window keeps itself alive; hide it, then drop the last handle.
@@ -332,52 +329,6 @@ impl Shell {
                 adapter.show_tray();
             }
         }
-    }
-}
-
-/// Runs a global shortcut on the UI thread, including without a window.
-pub(super) fn keybind(action: usize) {
-    let Some(shell) = SHELL.with(|shell| shell.borrow().upgrade()) else {
-        return;
-    };
-    let window = shell.window();
-    if window
-        .as_ref()
-        .is_some_and(|window| window.get_keybinds_paused())
-    {
-        return;
-    }
-    match action {
-        2 | 3 => {
-            let mut adapter = shell.adapter.borrow_mut();
-            if !adapter.app.state.voice.active() {
-                adapter.toggle_on_join(window.as_ref(), action == 3);
-                return;
-            }
-            let command = if action == 2 {
-                voice::Command::Mute(!adapter.app.state.voice.muted)
-            } else {
-                voice::Command::Deafen(!adapter.app.state.voice.deafened)
-            };
-            drop(adapter);
-            shell.act(Action::Voice(command));
-        }
-        4 => {
-            let mut adapter = shell.adapter.borrow_mut();
-            adapter.layout.input_mode = if adapter.layout.input_mode == InputMode::PushToTalk {
-                InputMode::VoiceActivity
-            } else {
-                InputMode::PushToTalk
-            };
-            yapfast_core::push_to_talk::set_on(adapter.layout.input_mode == InputMode::PushToTalk);
-            adapter.layout.write(&adapter.root);
-            if let Some(window) = window {
-                adapter.layout.apply(&window);
-                adapter.refresh(&window);
-            }
-        }
-        5 => shell.act(Action::Voice(voice::Command::Leave)),
-        _ => {}
     }
 }
 
