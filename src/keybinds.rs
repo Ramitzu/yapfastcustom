@@ -2696,7 +2696,10 @@ mod tests {
         assert_eq!(saved[2].action, Action::Unassigned, "Disconnect is gone");
         let keys = saved[0].keys.as_ref().unwrap();
         assert_eq!(
-            keys.keys().iter().map(|key| key.scancode).collect::<Vec<_>>(),
+            keys.keys()
+                .iter()
+                .map(|key| key.scancode)
+                .collect::<Vec<_>>(),
             [54, 43]
         );
         assert_eq!(keys.name(), "Shift + \\");
