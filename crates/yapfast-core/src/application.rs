@@ -602,6 +602,8 @@ pub struct AppState {
     pub hide_blocked: bool,
     /// A call from someone's menu starts without asking first.
     pub skip_call_prompt: bool,
+    /// Switching from one voice channel to another doesn't ask first.
+    pub skip_switch_prompt: bool,
     /// The member list's Activity panel's feed, in Discord's order: what
     /// everyone this account knows is doing, not just one server.
     pub activity_feed: Arc<[crate::chat::FeedEntry]>,
@@ -2424,6 +2426,8 @@ pub enum Action {
     HideBlocked(bool),
     /// Whether a call from someone's menu starts without asking first.
     SkipCallPrompt(bool),
+    /// Whether switching voice channels goes ahead without asking first.
+    SkipSwitchPrompt(bool),
     /// The window gained or lost focus.
     WindowFocused(bool),
     /// Hides or shows the cards in the member list's Activity panel.
@@ -4209,6 +4213,10 @@ impl Application {
             Action::ActivityCardsHidden(hidden) => self.set_activity_cards_hidden(hidden),
             Action::SkipCallPrompt(skip) => {
                 self.state.skip_call_prompt = skip;
+                vec![]
+            }
+            Action::SkipSwitchPrompt(skip) => {
+                self.state.skip_switch_prompt = skip;
                 vec![]
             }
             Action::HideBlocked(hide) => {

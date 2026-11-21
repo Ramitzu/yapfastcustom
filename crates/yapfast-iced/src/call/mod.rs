@@ -88,6 +88,8 @@ pub struct Call {
     /// dock's channel line under the pointer.
     pub since: Option<(String, std::time::Instant)>,
     pub detail_lit: bool,
+    /// The switch question's Don't ask again is ticked.
+    pub switch_ticked: bool,
     /// The noise suppression the dock's toggle turns back on.
     pub noise_last: yapfast_core::noise::Suppressor,
     /// The connection's details, while they or the signal's tooltip show.
@@ -170,6 +172,8 @@ pub enum Event {
     Start(bool),
     /// Switching calls confirmed, or not.
     Switch(bool),
+    /// The switch question's Don't ask again clicked.
+    SwitchTick,
     /// The corner picture pressed, the pointer moved to here in the window
     /// while it's held, and let go.
     Grab,
@@ -301,8 +305,22 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
                 Action::RequestJoinVoice(room)
             }
         }
-        Event::Switch(true) => Action::ConfirmVoiceSwitch,
-        Event::Switch(false) => Action::CancelVoiceSwitch,
+        Event::Switch(true) => {
+            if std::mem::take(&mut app.call.switch_ticked) {
+                app.client.dispatch(Action::SkipSwitchPrompt(true));
+                app.layout.skip_switch_prompt = true;
+                crate::layout::store(app.client.root(), "skip_switch_prompt", true);
+            }
+            Action::ConfirmVoiceSwitch
+        }
+        Event::Switch(false) => {
+            app.call.switch_ticked = false;
+            Action::CancelVoiceSwitch
+        }
+        Event::SwitchTick => {
+            app.call.switch_ticked = !app.call.switch_ticked;
+            return Task::none();
+        }
         Event::Grab => {
             app.call.grab = Some(None);
             return Task::none();

@@ -24,7 +24,11 @@ dock, and clicking the channel again, or the channel's line in the dock, opens
 it. A voice channel whose chat mentions you opens on its chat as it joins, as
 in Discord, and one you can't join opens without joining. Clicking another one
 during a call opens a dialog that asks before leaving the current one, and
-confirming joins it the same way. Coming back to a server that had a voice
+confirming joins it the same way. Its Don't ask again, ticked as you confirm,
+switches at once from then on (`skip_switch_prompt` in `layout.json`); joining
+from no call to watch a stream still asks. Under the dock's status, the others
+in the call show as small avatars, a muted or deafened one faded with the
+crossed-out microphone or headphones over it, red when a server did it. Coming back to a server that had a voice
 channel selected shows it without joining.
 
 The native LiveKit audio engine captures and plays audio through system

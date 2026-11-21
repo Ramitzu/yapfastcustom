@@ -125,7 +125,7 @@ impl Application {
         }
         if self.state.voice.active() {
             if self.state.voice.room.as_ref() != Some(&id) {
-                self.state.switch_voice = Some(id);
+                return self.ask_voice_switch(id);
             }
             vec![]
         } else {
@@ -180,6 +180,16 @@ impl Application {
         effects
     }
 
+    /// Asks before switching to `id`, or switches at once when this
+    /// account said not to ask while in a call.
+    fn ask_voice_switch(&mut self, id: String) -> Vec<Effect> {
+        self.state.switch_voice = Some(id);
+        if self.state.skip_switch_prompt && self.state.voice.active() {
+            return self.confirm_voice_switch();
+        }
+        vec![]
+    }
+
     pub(super) fn confirm_voice_switch(&mut self) -> Vec<Effect> {
         let Some(id) = self.state.switch_voice.take() else {
             return vec![];
@@ -230,8 +240,8 @@ impl Application {
             self.state.pending_watch = Some((room, user));
             effects.extend(self.watch_when_connected());
         } else if self.state.can_join_voice(&room) {
-            self.state.switch_voice = Some(room.clone());
-            self.state.pending_watch = Some((room, user));
+            self.state.pending_watch = Some((room.clone(), user));
+            effects.extend(self.ask_voice_switch(room));
         }
         effects
     }

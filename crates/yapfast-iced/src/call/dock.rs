@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use iced::{
     Alignment, Color, Element, Length, Padding,
-    widget::{button, column, container, mouse_area, row, text},
+    widget::{Row, button, column, container, mouse_area, row, stack, text},
 };
 use yapfast_core::voice::{self, Phase};
 
@@ -165,6 +165,9 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
         right: 8.0,
         left: 0.0,
     });
+    if active && let Some(people) = people_row(ctx, voice) {
+        dock = dock.push(people);
+    }
     if active && let Some(sharing) = &voice.sharing {
         dock = dock.push(sharing_line(ctx, voice, sharing));
     }
@@ -260,6 +263,56 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
         container(dock)
             .width(Length::Fill)
             .style(move |_| fill(panel))
+            .into(),
+    )
+}
+
+/// Fork: who else is in the call, as small avatars under its status, each
+/// muted or deafened one faded with the mark over it (red when a server did
+/// it), as Discord's panel shows them; none while this account is alone.
+fn people_row<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    voice: &'a voice::State,
+) -> Option<Element<'a, Message>> {
+    const SIDE: f32 = 20.0;
+    let theme = ctx.look.theme;
+    let faces: Vec<Element<'a, Message>> = voice
+        .participants
+        .iter()
+        .filter(|person| !person.local)
+        .map(|person| {
+            let mark = if person.deafened {
+                Some((Icon::HeadphoneOff, person.server_deafened))
+            } else if person.muted {
+                Some((Icon::MicOff, person.server_muted))
+            } else {
+                None
+            };
+            let opacity = if mark.is_some() { 0.45 } else { 1.0 };
+            let face = ctx.avatar(
+                person.avatar.as_deref(),
+                &person.user,
+                SIDE,
+                SIDE / 2.0,
+                opacity,
+            );
+            let Some((icon, server)) = mark else {
+                return face;
+            };
+            let ink = if server { theme.danger } else { Color::WHITE };
+            stack![face, container(ctx.look.glyph(icon, 14, ink)).center(SIDE)].into()
+        })
+        .collect();
+    if faces.is_empty() {
+        return None;
+    }
+    Some(
+        Row::with_children(faces)
+            .spacing(4)
+            .padding(Padding {
+                left: 24.0,
+                ..Padding::ZERO
+            })
             .into(),
     )
 }

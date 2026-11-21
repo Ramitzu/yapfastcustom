@@ -160,6 +160,29 @@ fn clicking_someone_sharing_from_outside_a_call_asks_then_watches_once_connected
 }
 
 #[test]
+fn told_not_to_ask_a_call_switches_at_once_but_joining_from_none_still_asks() {
+    let mut app = bob_live_in_lounge();
+    app.dispatch(Action::SkipSwitchPrompt(true));
+    show_bob(&mut app);
+    assert_eq!(
+        app.state.switch_voice.as_deref(),
+        Some("lounge"),
+        "no call: asks"
+    );
+    app.dispatch(Action::CancelVoiceSwitch);
+    let me = || in_call("@alice:test", true, false);
+    app.apply(call(Phase::Connected, "party-voice", vec![me()]));
+    assert!(matches!(
+        app.dispatch(Action::RequestJoinVoice("lounge".into())).as_slice(),
+        [
+            Effect::Backend(Command::Voice(voice::Command::Leave)),
+            Effect::Backend(Command::Voice(voice::Command::Join(room))),
+        ] if room == "lounge"
+    ));
+    assert!(app.state.switch_voice.is_none());
+}
+
+#[test]
 fn clicking_someone_sharing_from_another_call_switches_and_forgets_a_failed_join() {
     let mut app = bob_live_in_lounge();
     let me = || in_call("@alice:test", true, false);
