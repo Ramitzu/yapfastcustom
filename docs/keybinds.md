@@ -24,7 +24,10 @@ all up again; Escape, pressed first, stops without changing anything. On
 Windows, Mouse 4 (Back) and Mouse 5 (Forward) record too. While anything
 records, keybinds don't fire, so pressing a toggle's keys to record them
 doesn't toggle it; ones held already go on until their keys come up.
-`src/ui/keybinds.rs` has the page and the recorder.
+`crates/yapfast-iced/src/settings/keybinds.rs` has the page and records the
+keys with the core's `Recorder` (`yapfast_core::keybinds`); the client's
+`keybinds.rs` starts the watcher, which is the root crate's
+(`src/keybinds.rs`).
 
 ## Kept in layout.json
 
@@ -42,15 +45,16 @@ its last key, with the others before it in `with`:
 A single key is kept as before keybinds had more, and a build from then
 reads a combination as its last key: `layout.json` that fails to read loses
 every setting, so nothing here may fail on an older or newer file. An action
-from a later build reads as Unassigned. Keybinds as this fork saved them before 0.4.1 read too:
-the action as its place in the old list (Disconnect reads as Unassigned) and
-`key` with the other keys' bare scan codes in `with`, named together. Each keybind's `id` names its shortcut
+from a later build reads as Unassigned. Each keybind's `id` names its shortcut
 for the portal (`keybind-<id>`), so the desktop keeps what it allowed when
 others are removed; the Voice page's is `push-to-talk`, as before.
 
 ## Matching keys
 
-`src/keybinds.rs` turns key events into keybinds on whichever thread hears
+What a keybind is (its keys, its action, what `layout.json` keeps, the
+recorder and the notes on where keybinds work) is the core's
+(`yapfast_core::keybinds`), which both clients read. `src/keybinds.rs`
+turns key events into keybinds on whichever thread hears
 them, looking through the few keys bound; it allocates only when the
 keybinds change.
 
@@ -89,12 +93,6 @@ such keys altogether, in other apps and in Yapfast. Windows' made-up Left
 Ctrl that AltGr sends holds nothing. Right Shift, which the hook flags as extended, stays 0x36,
 as the window records it.
 
-While Yapfast's own window is in front, Windows doesn't call its hook for
-the keys typed into it (winit takes raw keyboard input), so there the
-window's key events run the keybinds, leaving out the presses winit makes
-up as it takes the focus, and the hook passes on what comes while Yapfast
-is in front.
-
 Windows may never send a key-up: the secure desktop (UAC, the lock screen)
 takes the keys, and Windows keeps input into a program run as administrator,
 such as some games, from the hook, as Discord warns of its own. So the hook
@@ -105,6 +103,21 @@ talk or push to mute holds, a timer checks every 250 ms and lets go of a key
 that's up. `YAPFAST_LOG=debug` logs a few key events that might be a bound key
 heard as another (a scan code of 0, or a bound key's virtual key with another
 scan code); other keys are never logged.
+
+The hooks heard nothing while Yapfast's own window had the focus, in every
+release up to 0.4.1 (issue #249): keybinds worked with another app in front
+and stopped as Yapfast came to the front. winit registers the process for raw
+keyboard and mouse input as its event loop starts, for device events Yapfast
+never reads, and Windows calls no low-level hook of a process registered so
+while one of its windows has the focus. So the hook's start removes that
+registration (`RIDEV_REMOVE`), and logs it. As a second line, the window's own
+key and side-button events go to the hook's thread, which runs keybinds by
+them until a hook has heard a bound key with Yapfast focused. Windows hands a
+key to the hook before the window, so each key counts once. If that ever
+happens the log says "the window's keys stand in". Wine calls the hooks
+whatever is registered, so neither half shows there: the raw-input cause
+comes from other programs' reports of the same symptom, not from a run on
+real Windows.
 
 Where none of these works, as on a wlroots desktop such as Sway, which has no
 GlobalShortcuts, the window's own key events stand in, so keybinds work while
