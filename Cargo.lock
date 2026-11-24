@@ -10691,7 +10691,7 @@ checksum = "aee1b19627c7c60102ab80d3a9cbe18de90bfe03bfa6c3715447681f0e8c8af6"
 
 [[package]]
 name = "yapfast"
-version = "0.4.1-main.20261121.local.11"
+version = "0.4.1-main.20261124.local.12"
 dependencies = [
  "anyhow",
  "arboard",
@@ -10734,6 +10734,7 @@ dependencies = [
  "directories",
  "emojis",
  "ffmpeg-src",
+ "flate2",
  "futures-util",
  "gif",
  "image",
@@ -10760,11 +10761,14 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thorvg-sys",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ttf-parser",
  "url",
  "uuid",
  "webrtc-sys",
@@ -10829,7 +10833,9 @@ dependencies = [
  "png",
  "pulldown-cmark",
  "qrcode",
+ "reqwest 0.13.5",
  "rfd",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -10851,6 +10857,7 @@ dependencies = [
  "iced_tiny_skia",
  "iced_wgpu",
  "resvg",
+ "sys-locale",
  "tokio",
  "tracing",
  "ttf-parser",
