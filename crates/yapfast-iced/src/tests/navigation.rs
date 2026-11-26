@@ -276,6 +276,23 @@ fn the_dm_search_keeps_the_dms_whose_names_hold_it() {
 }
 
 #[test]
+fn a_short_dm_list_recovers_after_a_scrolled_sidebar() {
+    let (mut app, _folder) = preview();
+    // The sidebar can carry the scroll report from a long server list
+    // into the first frame of a shorter DM list.
+    app.sidebar.scroll.offset = 2000.0;
+    let _ = app.update(Message::Rail(crate::rail::Event::Home));
+    assert!(!shows(&app, "Friday crew"));
+    interact(&mut app, |ui| {
+        ui.simulate([iced::Event::Window(iced::window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ))]);
+    });
+    assert_eq!(app.sidebar.scroll.offset, 0.0);
+    assert!(shows(&app, "Friday crew"));
+}
+
+#[test]
 fn with_its_setting_the_dm_lists_find_or_start_a_conversation_opens_the_quick_switcher() {
     let (mut app, _folder) = preview();
     app.layout.dm_search_switcher = true;
@@ -504,6 +521,7 @@ fn the_account_cards_avatar_rings_while_its_microphone_carries_voice() {
             muted: false,
             deafened: false,
             server_muted: false,
+            speaking_blocked: false,
             server_deafened: false,
             speaking: true,
             connected: true,
@@ -530,6 +548,59 @@ fn the_account_cards_avatar_rings_while_its_microphone_carries_voice() {
         (green[1] as f32 / 255.0 - live.g).abs() < 0.1,
         "in the live colour: {green:?}"
     );
+}
+
+#[test]
+fn the_account_cards_presence_dot_sits_over_the_speaking_ring() {
+    use yapfast_core::voice::{Participant, Phase};
+    let (mut app, _folder) = preview();
+    phase(&mut app, Phase::Connected);
+    change(&mut app, |state| {
+        state.preview = false;
+        state.discord_online = true;
+        state.discord_presence = Some("dnd".into());
+        state.voice.participants = vec![Participant {
+            id: "me".into(),
+            user: "me".into(),
+            person: "me".into(),
+            local: true,
+            muted: false,
+            deafened: false,
+            server_muted: false,
+            speaking_blocked: false,
+            server_deafened: false,
+            speaking: true,
+            connected: true,
+            problem: None,
+            streaming: false,
+            video: None,
+            avatar: None,
+        }];
+    });
+    assert!(app.ctx().account.speaking, "the ring is on");
+    let (width, _, pixels) = super::drawn(&mut account_card(&app));
+    let scale = 2.0;
+    let live = app.look().theme.live;
+    let green = |x: f32, y: f32| {
+        let at = (((y * scale) as usize) * width as usize + (x * scale) as usize) * 4;
+        let drawn = &pixels[at..at + 3];
+        let near = |drawn: u8, want: f32| (drawn as f32 / 255.0 - want).abs() < 0.1;
+        near(drawn[0], live.r) && near(drawn[1], live.g) && near(drawn[2], live.b)
+    };
+    // The avatar is 16 px in, centred down the card; its dot's 16 px sit
+    // 26 px into it, where the ring crosses its lower right.
+    let top = (crate::account::HEIGHT - 40.0) / 2.0;
+    assert!(
+        green(13.5, top + 20.0),
+        "the ring still shows left of the avatar"
+    );
+    for step in 29..=39 {
+        let t = step as f32;
+        assert!(
+            !green(16.0 + t, top + t),
+            "the ring shows through the dot {t} px into the avatar"
+        );
+    }
 }
 
 #[test]
@@ -892,6 +963,232 @@ fn a_busy_servers_tooltip_lists_its_voice_channels_under_the_pointer() {
 }
 
 #[test]
+fn group_dm_icons_wire_custom_placeholder_and_pair_across_sidebar_header_and_rail() {
+    use crate::pictures::GroupIcon;
+    use yapfast_core::{
+        application::Navigation,
+        chat::{ChatRoom, GroupAvatar, Presence},
+    };
+    let (mut app, _folder) = preview();
+    let template = (*app.client.state().rooms[0]).clone();
+    let pair = [
+        GroupAvatar {
+            id: "2".into(),
+            name: "Ann".into(),
+            avatar: "https://cdn.example/a2.png".into(),
+        },
+        GroupAvatar {
+            id: "5".into(),
+            name: "Cy".into(),
+            avatar: "https://cdn.example/a5.png".into(),
+        },
+    ];
+    change(&mut app, |state| {
+        state.navigation = Navigation::DirectMessages;
+        state.selected = Some("discord:@me:two".into());
+        state.rooms = vec![
+            Arc::new(ChatRoom {
+                id: "discord:@me:custom".into(),
+                name: "Custom".into(),
+                network: yapfast_core::network::Network::Discord,
+                direct: true,
+                person: None,
+                members: 4,
+                unread: 1,
+                mentions: 1,
+                avatar: Some("https://cdn.example/custom.png".into()),
+                group_avatars: None,
+                presence: Some(Presence::Online),
+                ..template.clone()
+            }),
+            Arc::new(ChatRoom {
+                id: "discord:@me:two".into(),
+                name: "Two".into(),
+                network: yapfast_core::network::Network::Discord,
+                direct: true,
+                person: None,
+                members: 2,
+                unread: 1,
+                mentions: 1,
+                avatar: None,
+                group_avatars: None,
+                presence: Some(Presence::Online),
+                ..template.clone()
+            }),
+            Arc::new(ChatRoom {
+                id: "discord:@me:five".into(),
+                name: "Five".into(),
+                network: yapfast_core::network::Network::Discord,
+                direct: true,
+                person: None,
+                members: 5,
+                unread: 1,
+                mentions: 1,
+                avatar: None,
+                group_avatars: Some(pair.clone()),
+                presence: Some(Presence::Online),
+                ..template
+            }),
+        ];
+    });
+
+    let side_room = |app: &App, id: &str| {
+        app.sidebar
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                crate::sidebar::SideRow::Room(room) if room.id == id => Some(room.clone()),
+                _ => None,
+            })
+            .expect("sidebar room")
+    };
+    assert_eq!(side_room(&app, "discord:@me:custom").group_icon, None);
+    assert_eq!(
+        side_room(&app, "discord:@me:custom").avatar.as_deref(),
+        Some("https://cdn.example/custom.png")
+    );
+    assert_eq!(
+        side_room(&app, "discord:@me:two").group_icon,
+        Some(GroupIcon::Placeholder(0x29c566))
+    );
+    assert_eq!(
+        side_room(&app, "discord:@me:two").presence,
+        Some(Presence::Online)
+    );
+    assert_eq!(
+        side_room(&app, "discord:@me:five").group_icon,
+        Some(GroupIcon::Pair(pair.clone()))
+    );
+    assert_eq!(
+        side_room(&app, "discord:@me:five").presence,
+        Some(Presence::Online)
+    );
+
+    // Header reflects the currently selected group DM's icon variant, with
+    // no dot, as Discord's header bar draws a group's icon.
+    assert_eq!(
+        app.header.group_icon,
+        Some(GroupIcon::Placeholder(0x29c566))
+    );
+    assert_eq!(app.header.presence, None);
+
+    change(&mut app, |state| {
+        state.selected = Some("discord:@me:five".into());
+    });
+    assert_eq!(app.header.group_icon, Some(GroupIcon::Pair(pair.clone())));
+    assert_eq!(app.header.presence, None);
+
+    change(&mut app, |state| {
+        state.selected = Some("discord:@me:custom".into());
+    });
+    assert_eq!(app.header.group_icon, None);
+    assert_eq!(
+        app.header.avatar.as_deref(),
+        Some("https://cdn.example/custom.png")
+    );
+
+    // Unread DM tiles on the rail carry the same group icon variant.
+    let rail_item = |id: &str| {
+        app.rail
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .expect("rail item")
+    };
+    assert_eq!(rail_item("discord:@me:custom").group_icon, None);
+    assert_eq!(
+        rail_item("discord:@me:two").group_icon,
+        Some(GroupIcon::Placeholder(0x29c566))
+    );
+    assert_eq!(
+        rail_item("discord:@me:five").group_icon,
+        Some(GroupIcon::Pair(pair))
+    );
+}
+
+#[test]
+fn group_dm_icons_render_placeholder_and_overlapping_pair_with_cutout() {
+    use crate::pictures::{Face, GroupFace};
+    use iced::{Color, Point, Settings, Size, widget::container};
+    use yapfast_core::chat::{GroupAvatar, Picture, Pixels, Presence};
+    let (mut app, _folder) = preview();
+    let solid = |value: u8| {
+        Arc::new(Picture {
+            width: 32,
+            height: 32,
+            rgba: Pixels::new(32, 32, vec![value; 32 * 32 * 4]),
+            ..Default::default()
+        })
+    };
+    let pair = [
+        GroupAvatar {
+            id: "2".into(),
+            name: "Ann".into(),
+            avatar: "back.png".into(),
+        },
+        GroupAvatar {
+            id: "5".into(),
+            name: "Cy".into(),
+            avatar: "front.png".into(),
+        },
+    ];
+    change(&mut app, |state| {
+        state.pictures.insert("back.png".into(), solid(200));
+        state.pictures.insert("front.png".into(), solid(80));
+    });
+
+    fn sample(app: &App, face: Face<'_>) -> (u32, u32, Vec<u8>) {
+        let el = container(app.ctx().face(face))
+            .width(32)
+            .height(32)
+            .style(|_| crate::style::fill(Color::BLACK));
+        let mut ui =
+            iced_test::Simulator::with_size(Settings::default(), Size::new(32.0, 32.0), el);
+        super::drawn(&mut ui)
+    }
+    let at = |width: u32, rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * width + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+
+    // 2-member placeholder: green circle, white group glyph in middle, online dot bottom-right.
+    let (w, _, placeholder) = sample(
+        &app,
+        Face::new(None, "Two", 32.0)
+            .group(Some(GroupFace::Placeholder(0x29c566)))
+            .dot(Some((Presence::Online, 0x000000, Point::new(20.0, 20.0)))),
+    );
+    let top = at(w, &placeholder, 32, 8);
+    assert!(
+        top[1] > top[0] + 40 && top[1] > top[2] + 20,
+        "expected green placeholder circle, got {top:?}"
+    );
+    let dot = at(w, &placeholder, 54, 54);
+    assert!(
+        dot[1] > dot[0] + 30 && dot[1] > dot[2] + 20,
+        "expected online dot bottom-right, got {dot:?}"
+    );
+
+    // >2-member overlapping pair: back top-left, transparent cutout gap, front bottom-right.
+    let (w, _, overlap) = sample(
+        &app,
+        Face::new(None, "Five", 32.0).group(Some(GroupFace::Pair(&pair))),
+    );
+    let back = at(w, &overlap, 14, 14);
+    assert!(back[0] > 170, "expected bright back avatar, got {back:?}");
+    let cutout = at(w, &overlap, 26, 26);
+    assert!(
+        cutout[0] < 20 && cutout[1] < 20 && cutout[2] < 20,
+        "expected transparent cutout revealing black ground, got {cutout:?}"
+    );
+    let front = at(w, &overlap, 43, 43);
+    assert!(
+        (60..=100).contains(&front[0]),
+        "expected darker front avatar, got {front:?}"
+    );
+}
+
+#[test]
 fn a_closed_folder_shows_up_to_four_server_icons_in_a_two_by_two_grid() {
     use iced_test::{Simulator, selector::Candidate};
     use yapfast_core::chat::{ChatServer, Picture, Pixels, ServerFolder};
@@ -1052,4 +1349,154 @@ fn holding_alt_over_a_channel_peeks_at_it_only_with_the_switch_on() {
     // A late timer for a row left asks for nothing.
     let _ = app.update(Message::Peek(peek::Event::Due("games".into())));
     assert!(app.client.state().peek.is_none());
+}
+
+#[test]
+fn favorites_keep_saved_category_order_and_open_real_conversations() {
+    use crate::sidebar::SideRow;
+    use yapfast_core::{
+        application::{ChannelFavorite, MenuChoice},
+        network::Network,
+    };
+    let (mut app, _folder) = preview();
+    change(&mut app, |state| {
+        state.preview = false;
+        state.discord_linked = true;
+        state.discord_online = true;
+        state.favorites_visible = true;
+        for (index, room) in state.rooms.iter_mut().take(3).enumerate() {
+            let room = std::sync::Arc::make_mut(room);
+            room.id = if index == 2 {
+                "discord:10:43".into()
+            } else {
+                format!("discord:@me:{}", index + 41)
+            };
+            room.network = Network::Discord;
+            room.direct = index < 2;
+            room.person = (index == 0).then(|| "2".into());
+            room.voice = false;
+            room.parent = None;
+            room.locked = false;
+            room.request = false;
+            room.unread = 0;
+            room.mentions = 0;
+            room.forum = index == 2;
+            room.people.clear();
+        }
+        let mut post = (*state.rooms[2]).clone();
+        post.id = "discord:10:44".into();
+        post.parent = Some("discord:10:43".into());
+        post.forum = false;
+        post.unread = 1;
+        post.mentions = 2;
+        state.rooms.push(std::sync::Arc::new(post));
+        state.channel_favorites = vec![
+            ChannelFavorite {
+                id: "900".into(),
+                name: "Friends".into(),
+                category: true,
+                position: 0,
+                ..Default::default()
+            },
+            ChannelFavorite {
+                id: "42".into(),
+                name: "Second".into(),
+                reference: true,
+                parent: "900".into(),
+                position: 1,
+                ..Default::default()
+            },
+            ChannelFavorite {
+                id: "41".into(),
+                name: "First".into(),
+                reference: true,
+                parent: "900".into(),
+                position: 0,
+                ..Default::default()
+            },
+            ChannelFavorite {
+                id: "43".into(),
+                name: "Top level".into(),
+                reference: true,
+                position: 1,
+                ..Default::default()
+            },
+        ];
+        state.list_changes += 1;
+    });
+    let _ = app.update(Message::Rail(crate::rail::Event::Server(
+        "@favorites".into(),
+    )));
+    assert_eq!(app.client.state().navigation, Navigation::Favorites);
+    let labels: Vec<_> = app
+        .sidebar
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            SideRow::Heading { name, .. } => Some(name.as_str()),
+            SideRow::Room(room) => Some(room.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    // The channels in no category come first, as in Discord's client, and a
+    // one-to-one DM keeps its person's name.
+    let dm = app
+        .client
+        .state()
+        .rooms
+        .iter()
+        .find(|room| room.id == "discord:@me:41")
+        .unwrap()
+        .name
+        .clone();
+    assert_eq!(labels, ["Top level", "Friends", dm.as_str(), "Second"]);
+    let forum = app
+        .sidebar
+        .rows
+        .iter()
+        .find_map(|row| match row {
+            SideRow::Room(room) if room.id == "discord:10:43" => Some(room),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((forum.posts.as_str(), forum.badge.as_str()), ("1", "2"));
+    // The tile counts the mentions of what's saved and its threads, as
+    // Discord's does, and is unread unless Favorites are muted.
+    let tile = |app: &App| {
+        crate::rail::rail(app.client.state(), &Default::default())
+            .into_iter()
+            .find(|item| item.id == "@favorites")
+            .unwrap()
+    };
+    assert_eq!(
+        (tile(&app).unread, tile(&app).badge),
+        (true, "2".to_owned())
+    );
+    change(&mut app, |state| state.favorites_muted = true);
+    assert_eq!(
+        (tile(&app).unread, tile(&app).badge),
+        (false, "2".to_owned())
+    );
+    let _ = app.update(Message::Side(crate::sidebar::Event::Select(
+        "discord:@me:42".into(),
+    )));
+    assert_eq!(
+        app.client.state().selected.as_deref(),
+        Some("discord:@me:42")
+    );
+    assert_eq!(app.client.state().navigation, Navigation::Favorites);
+    assert!(
+        app.client
+            .state()
+            .menu_choices("discord:@me:42")
+            .contains(&MenuChoice::RemoveFavorite)
+    );
+    let _ = app.update(Message::Side(crate::sidebar::Event::Toggle("900".into())));
+    assert!(app.sidebar.rows.iter().any(|row| matches!(
+        row,
+        SideRow::Heading {
+            collapsed: true,
+            ..
+        }
+    )));
 }
