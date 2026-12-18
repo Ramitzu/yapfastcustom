@@ -303,6 +303,18 @@ fn friends_blocked_tab_lists_filters_and_unblocks_accounts() {
         ui.click("Blocked").expect("the Blocked tab");
     });
     assert!(shows(&app, "Blocked \u{2014} 2"));
+    // Fork: the list waits for its button, and hides again on a tab switch.
+    assert!(!shows(&app, "Mallory") && !shows(&app, "Trent"));
+    interact(&mut app, |ui| {
+        ui.click("Show blocked users").expect("the show button");
+    });
+    assert!(shows(&app, "Mallory") && shows(&app, "Trent"));
+    let _ = app.update(Message::Friends(friends::Event::Tab(friends::Tab::All)));
+    let _ = app.update(Message::Friends(friends::Event::Tab(friends::Tab::Blocked)));
+    assert!(!shows(&app, "Mallory"));
+    interact(&mut app, |ui| {
+        ui.click("Show blocked users").expect("the show button");
+    });
     assert!(shows(&app, "Mallory") && shows(&app, "mallory_m"));
     assert!(shows(&app, "Trent"));
 

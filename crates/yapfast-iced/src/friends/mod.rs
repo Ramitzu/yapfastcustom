@@ -64,6 +64,8 @@ pub struct Friends {
     pub discover_scroll: Option<Scroll>,
     pub discover_pictures: std::collections::HashSet<String>,
     pub spam_open: bool,
+    /// Fork: the Blocked tab's list shows only once its button is pressed.
+    pub blocked_revealed: bool,
     /// The add dialog's username, and whether its last request went.
     pub add_name: String,
     add_sent: bool,
@@ -80,6 +82,8 @@ pub enum Event {
     Menu(String),
     /// Unblock someone from the Blocked tab.
     Unblock(String),
+    /// Fork: show the Blocked tab's list, hidden until asked for.
+    ShowBlocked,
     Accept(String),
     Remove(String),
     /// A message request's conversation.
@@ -112,6 +116,7 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             }
             app.friends.tab = tab;
             app.friends.scroll = None;
+            app.friends.blocked_revealed = false;
             return Task::batch([
                 operation::scroll_to(
                     LIST,
@@ -146,6 +151,10 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             change: RelationshipChange::Unblock,
             location: "Friends",
         }),
+        Event::ShowBlocked => {
+            app.friends.blocked_revealed = true;
+            return app.ask();
+        }
         Event::Accept(user) => app.client.dispatch(Action::Befriend(user)),
         Event::Remove(user) => app.client.dispatch(Action::RemoveFriendRequest(user)),
         Event::Open(room) => {
@@ -216,7 +225,12 @@ pub fn friends_pictures(app: &App) -> Vec<String> {
         Some(DmScreen::Friends) => {
             let scroll = app.friends.scroll.unwrap_or(Scroll::new(app.window.height));
             if app.friends.tab == Tab::Blocked {
-                let shown = blocked_shown(app.ctx());
+                // Fork: no pictures while the list is hidden.
+                let shown = if app.friends.blocked_revealed {
+                    blocked_shown(app.ctx())
+                } else {
+                    Vec::new()
+                };
                 let (first, last) = scroll.range(shown.len(), ROW, 0.0);
                 for person in &shown[first..last] {
                     urls.extend(person.avatar.clone());
@@ -1015,6 +1029,18 @@ fn blocked_list<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
             "No blocked account matches that."
         };
         page = page.push(container(text(words).size(14).color(theme.secondary)).padding([0, 8]));
+    }
+    // Fork: the list stays hidden until its button is pressed (Rami).
+    if !shown.is_empty() && !ctx.friends.blocked_revealed {
+        let show = action(
+            theme,
+            "Show blocked users",
+            Kind::Primary,
+            Some(Message::Friends(Event::ShowBlocked)),
+        )
+        .small()
+        .height(32.0);
+        return page.push(container(show).padding([0, 8])).into();
     }
     let scroll = ctx
         .friends
