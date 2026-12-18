@@ -13,6 +13,12 @@ macro_rules! bin_reference {
     (SubF) => {
         |a, b| b - a
     };
+    (Div) => {
+        |a, b| a / b
+    };
+    (DivF) => {
+        |a, b| b / a
+    };
     (Min) => {
         |a, b| a.min(b)
     };
@@ -58,4 +64,5 @@ pub mod silu;
 pub mod tanh;
 #[macro_use]
 pub mod weights;
+pub mod lazy_pack;
 pub mod strided_panel;

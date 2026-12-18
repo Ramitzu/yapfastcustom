@@ -33,3 +33,24 @@ Changes, marked `Yapfast port` in the source:
    system lives, so a face removed from the database stays in memory. The
    iced client removes the person's own font files' faces when they change
    (`crates/yapfast-iced-kit/src/custom_font.rs`).
+5. `src/font/fallback/mod.rs`, `src/shape.rs`: `Fallback::emoji_fallback`
+   and `Fallback::is_emoji`. A cluster the application says asks to be an
+   emoji (an emoji by default, or with variation selector 16, a keycap, a
+   flag) takes the glyph of the emoji families when they have one, ahead of
+   the default font's and the script's. Stock, the first font with the
+   character won, so DM Sans drew ©️, ↔️ and 1️⃣ as text
+   (`crates/yapfast-iced-kit/src/fonts.rs`).
+6. `Cargo.toml`, `src/shape.rs`: HarfRust 0.12 and Skrifa 0.44 in place of
+   0.3 and 0.37, so they share read-fonts with Swash; `shape_fallback` passes
+   the cached plan and the features to `Shaper::shape` through
+   `ShapeOptions`, which replaced `shape_with_plan`.
+7. `src/swash.rs`: each glyph is scaled from the font's default axes, with
+   only its weight set. Swash's `ScaleContext` keeps one buffer of variation
+   coordinates for every font, and `ScalerBuilder::variations` only resizes
+   it, so an axis the glyph's font has and the key doesn't set kept the
+   previous font's value. DM Sans's first axis is `opsz`, which a weight-first
+   variable font (Noto CJK, JetBrains Mono) left non-zero: DM Sans glyphs
+   drawn after one came out at a larger optical size, a pixel off, and the
+   atlas kept them under their key for the rest of the session. The outline
+   path also sets the weight now, as the image path did. The test in
+   `src/swash.rs` covers it.

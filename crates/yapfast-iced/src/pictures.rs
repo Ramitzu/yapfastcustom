@@ -73,12 +73,17 @@ pub fn install() {
     if crate::renderer::gpu() {
         return;
     }
-    yapfast_core::chat::set_pixel_buffers(|width, height, rgba| {
-        let mut pixels = rgba.to_vec();
-        debug_assert_eq!(pixels.len(), width as usize * height as usize * 4);
-        paint::to_native(&mut pixels);
-        Box::new(NativePixels(pixels))
-    });
+    yapfast_core::chat::set_pixel_buffers(native_pixels);
+}
+
+fn native_pixels(
+    width: u32,
+    height: u32,
+    mut pixels: Vec<u8>,
+) -> Box<dyn yapfast_core::chat::PixelBuffer> {
+    debug_assert_eq!(pixels.len(), width as usize * height as usize * 4);
+    paint::to_native(&mut pixels);
+    Box::new(NativePixels(pixels))
 }
 
 /// The order of a picture's bytes: tiny-skia's where [`install`] made its
@@ -220,9 +225,6 @@ pub struct Pictures {
     pub players: Players,
     /// Copies of pictures at the sizes messages show them at.
     pub fitter: RefCell<Fitter>,
-    /// Whether each picture shown in a box is opaque all over, looked at
-    /// once: one that is hides the box's ground, which isn't drawn then.
-    opaque: RefCell<Converted<bool>>,
 }
 
 impl Pictures {
@@ -236,20 +238,7 @@ impl Pictures {
             emoji: Default::default(),
             players: Players::default(),
             fitter: RefCell::new(fitter),
-            opaque: Default::default(),
         }
-    }
-
-    /// Whether `picture` is opaque all over.
-    pub fn opaque(&self, picture: &Arc<Picture>) -> bool {
-        self.opaque.borrow_mut().get(picture, |picture| {
-            picture
-                .rgba
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|pixel| pixel[3] == 255)
-        })
     }
 
     /// A view is being built until the guard drops: what it shows is noted
@@ -278,7 +267,6 @@ impl Pictures {
     /// too, and the sizes no picture is drawn at any more.
     pub fn prune(&self) {
         self.previews.borrow_mut().prune(1);
-        self.opaque.borrow_mut().prune(0);
         self.scaled.borrow_mut().retain(|_, converted| {
             converted.prune(0);
             !converted.is_empty()
@@ -292,7 +280,6 @@ impl Pictures {
     /// The window went: every picture made for it goes.
     pub fn forget(&self) {
         *self.previews.borrow_mut() = Default::default();
-        *self.opaque.borrow_mut() = Default::default();
         self.scaled.borrow_mut().clear();
         self.group_backs.borrow_mut().clear();
         self.group_fallback_backs.borrow_mut().clear();
@@ -306,7 +293,6 @@ impl Pictures {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.previews.borrow().is_empty()
-            && self.opaque.borrow().is_empty()
             && self.scaled.borrow().is_empty()
             && self.group_backs.borrow().is_empty()
             && self.group_fallback_backs.borrow().is_empty()
@@ -398,6 +384,48 @@ impl Player {
         self.due = (due + Duration::from_millis(u64::from(delay))).max(now);
         Some(frame)
     }
+
+    /// Advances a picture playing from cached frames, returning the index of
+    /// the frame that fell due by `now`.
+    pub fn advance(&mut self, now: Instant) -> Option<usize> {
+        let due = self.due()?;
+        if now < due {
+            return None;
+        }
+        let animation = self.picture.animation.as_ref()?;
+        let total = animation.delays.len();
+        if total == 0 {
+            return None;
+        }
+        if self.index >= total {
+            self.played += 1;
+            if animation.plays != 0 && self.played >= animation.plays {
+                return None;
+            }
+            self.index = 0;
+        }
+        let current = self.index;
+        let delay = animation
+            .delays
+            .get(current)
+            .copied()
+            .unwrap_or(100)
+            .max(20);
+        self.index += 1;
+        self.due = (due + Duration::from_millis(u64::from(delay))).max(now);
+        Some(current)
+    }
+
+    /// Releases the frame iterator and underlying file when all frames have
+    /// been cached.
+    pub fn drop_frames(&mut self) {
+        self.frames = Box::new(std::iter::empty());
+    }
+
+    /// How many frames this pass through the animation has shown.
+    pub fn index(&self) -> usize {
+        self.index
+    }
 }
 
 /// Small pictures the client draws for marks: presence dots, in the
@@ -410,16 +438,16 @@ pub enum Mark {
 
 pub use crate::icons::Icon;
 
-/// Whether moving pictures play, as Messages' Animate choice and the
-/// window's focus say, and not while nobody is using Yapfast, whatever
-/// Animate says (`crate::away`); while they don't, each shows its first
-/// frame and nothing asks for frames.
+/// Whether moving pictures play, as Accessibility's Animate choice (or
+/// reduced motion stilling them) and the window's focus say, and not while
+/// nobody is using Yapfast, whatever Animate says (`crate::away`); while
+/// they don't, each shows its first frame and nothing asks for frames.
 pub fn plays(app: &App) -> bool {
     if app.away.inactive {
         return false;
     }
-    match app.layout.prefs.animate {
-        crate::layout::Animate::Focused => app.shell.focused,
+    match app.layout.animate() {
+        crate::layout::Animate::Focused | crate::layout::Animate::Hover => app.shell.focused,
         crate::layout::Animate::Always => true,
         crate::layout::Animate::Never => false,
     }
@@ -496,6 +524,10 @@ pub struct Face<'a> {
     pub decoration: Option<&'a str>,
     /// Whether the decoration plays: its row or card is pointed at.
     pub play: bool,
+    /// Whether a Nitro avatar plays its GIF ([`looks::moving_avatar`]),
+    /// once it has come and while pictures play: its row or message group
+    /// is pointed at.
+    pub animate: bool,
     /// The presence dot, the ring's colour, and where the dot goes.
     pub dot: Option<(Presence, u32, Point)>,
     /// A group DM's fallback icon when `url` is `None`.
@@ -513,6 +545,11 @@ pub struct Face<'a> {
     /// Degrees a theme's frame turns about the face's centre (Zine's
     /// member prints); the picture in it stays straight.
     pub turn: f32,
+    /// Discord's typing badge in the presence dot's place while someone
+    /// types: the ring's colour and where the dot goes. It takes the dot's
+    /// presence's colour, or online's with no dot (a group DM's, as
+    /// Discord's).
+    pub typing: Option<(u32, Point)>,
 }
 
 impl<'a> Face<'a> {
@@ -527,6 +564,7 @@ impl<'a> Face<'a> {
             opacity: 1.0,
             decoration: None,
             play: false,
+            animate: false,
             dot: None,
             group: None,
             dot_size: None,
@@ -534,6 +572,7 @@ impl<'a> Face<'a> {
             frame: None,
             initial: None,
             turn: 0.0,
+            typing: None,
         }
     }
 
@@ -571,6 +610,10 @@ impl<'a> Face<'a> {
         }
     }
 
+    pub fn animate(self, animate: bool) -> Self {
+        Self { animate, ..self }
+    }
+
     pub fn dot(self, dot: Option<(Presence, u32, Point)>) -> Self {
         Self { dot, ..self }
     }
@@ -590,6 +633,10 @@ impl<'a> Face<'a> {
     pub fn frame(self, frame: Option<&'a yapfast_core::themes::lists::TileArt>) -> Self {
         Self { frame, ..self }
     }
+
+    pub fn typing(self, typing: Option<(u32, Point)>) -> Self {
+        Self { typing, ..self }
+    }
 }
 
 /// A tint, as 0xRRGGBB, for an avatar without a picture: mid tones that
@@ -608,6 +655,36 @@ pub fn tint(key: &str) -> u32 {
     TINTS[(hash >> 20) as usize % TINTS.len()]
 }
 
+/// An avatar without a picture: `name`'s first letter, white, on the tint
+/// `key` picks, `size` across with `radius` corners; a plugin's picture that
+/// hasn't come is drawn with it too.
+pub fn initial_face<'a, M: 'a>(
+    theme: &crate::theme::Theme,
+    name: &str,
+    key: &str,
+    size: f32,
+    radius: f32,
+    opacity: f32,
+) -> Element<'a, M> {
+    let tint = faded(hex(tint(key)), opacity);
+    // A theme's window draws the initials as Slint does: 700, 0.42 of
+    // the face, in the theme's body face; otherwise the window's face.
+    let words = text(initials(name)).color(faded(Color::WHITE, opacity));
+    let words = if theme.packaged() {
+        let mut font = theme.font("body", crate::fonts::BOLD);
+        font.weight = crate::fonts::BOLD.weight;
+        words.size(size * 0.42).font(font)
+    } else {
+        words
+            .size(size * 0.4)
+            .font(theme.font("small", crate::fonts::MEDIUM))
+    };
+    container(words)
+        .center(size)
+        .style(move |_| rounded(tint, radius))
+        .into()
+}
+
 /// The first letter, in capitals, which an avatar without a picture shows.
 pub fn initials(name: &str) -> String {
     name.chars()
@@ -618,6 +695,11 @@ pub fn initials(name: &str) -> String {
 /// A copy of a core picture at another size: the picture, the size, and
 /// whether it's cut to cover the size (else stretched to it).
 pub type FitKey = (usize, u32, u32, bool);
+
+// A busy resize must not pin every source and every intermediate size.
+// If the queue fills the next view retries what is still visible.
+const FIT_JOBS: usize = 32;
+const FIT_RESULTS: usize = 4;
 
 /// A copy the fitter made.
 #[derive(Clone)]
@@ -634,7 +716,7 @@ pub struct Fitted {
 /// go of once no view shows them; until a copy comes its place shows its
 /// ground. A copy made comes back as a [`Fitted`].
 pub struct Fitter {
-    jobs: std::sync::mpsc::Sender<(FitKey, Arc<Picture>, MediaLook)>,
+    jobs: std::sync::mpsc::SyncSender<(FitKey, Arc<Picture>, MediaLook)>,
     /// Copies made, by what they copy, with the picture so a copy of a
     /// picture the core let go of goes too.
     done: HashMap<FitKey, (Weak<Picture>, Handle)>,
@@ -652,8 +734,12 @@ impl Fitter {
         Self,
         impl iced::futures::Stream<Item = Fitted> + Send + 'static,
     ) {
-        let (jobs, queue) = std::sync::mpsc::channel::<(FitKey, Arc<Picture>, MediaLook)>();
-        let (made, copies) = iced::futures::channel::mpsc::unbounded();
+        let (jobs, queue) =
+            std::sync::mpsc::sync_channel::<(FitKey, Arc<Picture>, MediaLook)>(FIT_JOBS);
+        let (made, copies) = tokio::sync::mpsc::channel(FIT_RESULTS);
+        let copies = iced::futures::stream::unfold(copies, |mut receiver| async move {
+            receiver.recv().await.map(|copy| (copy, receiver))
+        });
         let spawned = std::thread::Builder::new()
             .name("fitter".into())
             .spawn(move || {
@@ -673,7 +759,7 @@ impl Fitter {
                         media,
                     };
                     drop(picture);
-                    if made.unbounded_send(fitted).is_err() {
+                    if made.blocking_send(fitted).is_err() {
                         break;
                     }
                 }
@@ -710,8 +796,8 @@ impl Fitter {
         if let Some((_, handle)) = self.done.get(&key) {
             return Some(handle.clone());
         }
-        if self.asked.insert(key) {
-            self.jobs.send((key, picture.clone(), media)).ok();
+        if self.asked.insert(key) && self.jobs.try_send((key, picture.clone(), media)).is_err() {
+            self.asked.remove(&key);
         }
         None
     }
@@ -846,7 +932,13 @@ impl<'a> crate::ctx::Ctx<'a> {
                 .entry((width, height, cover))
                 .or_default()
                 .get(picture, |picture| {
-                    let pixels = themed_native(picture, media);
+                    let first = (media.media == Media::Normal)
+                        .then(|| picture.rgba.take_for_fit())
+                        .flatten();
+                    let pixels = match &first {
+                        Some(source) => std::borrow::Cow::Borrowed(&source[..]),
+                        None => themed_native(picture, media),
+                    };
                     let pixels = fitted(
                         &pixels,
                         (picture.width, picture.height),
@@ -875,11 +967,19 @@ impl<'a> crate::ctx::Ctx<'a> {
         })
     }
 
+    pub fn plays_kind(self, kind: crate::layout::AnimationKind) -> bool {
+        self.plays && kind.enabled(&self.layout.prefs)
+    }
+
+    pub fn plays_on_hover(self) -> bool {
+        self.layout.animate() == crate::layout::Animate::Hover
+    }
+
     /// An animated custom emoji's picture at `url`, `side` across, playing
     /// in `players` while pictures play, its still showing until the first
     /// frame; none for a still emoji or one whose picture hasn't come.
     pub fn playing_emoji(self, url: &str, side: u32, players: &'a Players) -> Option<Animated<'a>> {
-        if !self.plays {
+        if !self.plays_kind(crate::layout::AnimationKind::Emoji) {
             return None;
         }
         let picture = self.state.pictures.get(url)?;
@@ -895,7 +995,8 @@ impl<'a> crate::ctx::Ctx<'a> {
                     false,
                     self.media_look(),
                 )
-                .still(still),
+                .still(still)
+                .on_hover(self.plays_on_hover()),
         )
     }
 
@@ -904,14 +1005,22 @@ impl<'a> crate::ctx::Ctx<'a> {
     /// at `at` within a layout of `size`; it shows nothing until its first
     /// frame unless given a still.
     pub fn moving(self, url: &str, size: Size, at: Rectangle, cover: bool) -> Option<Animated<'a>> {
-        if !self.plays {
+        if !self.plays_kind(crate::layout::AnimationKind::Other) {
             return None;
         }
         let picture = self.state.pictures.get(url)?;
         picture.animation.as_ref()?;
+        let hover = self.plays_on_hover();
+        let still = if hover {
+            self.fit(picture, at.width as u32, at.height as u32, cover)
+        } else {
+            None
+        };
         Some(
             self.pictures
-                .animated(picture, size, at, cover, self.media_look()),
+                .animated(picture, size, at, cover, self.media_look())
+                .still(still)
+                .on_hover(hover),
         )
     }
 
@@ -971,8 +1080,26 @@ impl<'a> crate::ctx::Ctx<'a> {
     }
 
     /// [`App::avatar`], its tint picked by `key` rather than the name, as
-    /// the inbox tints a room's by its id.
+    /// the inbox tints a room's by its id. Streamer mode's cover takes it
+    /// whole, in its own shape.
     pub fn avatar_tinted(
+        self,
+        url: Option<&str>,
+        name: &str,
+        key: &str,
+        size: f32,
+        radius: f32,
+        opacity: f32,
+    ) -> Element<'a, Message> {
+        let drawn = self.avatar_drawn(url, name, key, size, radius, opacity);
+        self.private_shape(
+            crate::privacy::Detail::Avatars,
+            drawn,
+            self.look.theme.avatar_radius(size, radius),
+        )
+    }
+
+    fn avatar_drawn(
         self,
         url: Option<&str>,
         name: &str,
@@ -1001,24 +1128,28 @@ impl<'a> crate::ctx::Ctx<'a> {
                 .opacity(opacity)
                 .into();
         }
-        let tint = faded(hex(tint(key)), opacity);
-        // A theme's window draws the initials as Slint does: 700, 0.42 of
-        // the face, in the theme's body face; otherwise the window's face.
-        let theme = self.look.theme;
-        let words = text(initials(name)).color(faded(Color::WHITE, opacity));
-        let words = if theme.packaged() {
-            let mut font = theme.font("body", crate::fonts::BOLD);
-            font.weight = crate::fonts::BOLD.weight;
-            words.size(size * 0.42).font(font)
-        } else {
-            words
-                .size(size * 0.4)
-                .font(theme.font("small", crate::fonts::MEDIUM))
-        };
-        container(words)
-            .center(size)
-            .style(move |_| rounded(tint, radius))
-            .into()
+        initial_face(self.look.theme, name, key, size, radius, opacity)
+    }
+
+    /// A Nitro avatar at `url` playing its GIF, `size` across, its still
+    /// showing until the first frame; none for a still avatar, while
+    /// pictures are held still, or until the GIF has come.
+    fn moving_avatar(
+        self,
+        url: &str,
+        size: f32,
+        radius: f32,
+        opacity: f32,
+    ) -> Option<Element<'a, Message>> {
+        let square = Size::new(size, size);
+        let moving = self.moving(
+            &looks::moving_avatar(url)?,
+            square,
+            Rectangle::with_size(square),
+            true,
+        )?;
+        let still = self.picture(url, size as u32, size as u32, true);
+        Some(moving.radius(radius).opacity(opacity).still(still).into())
     }
 
     /// Discord's group-people placeholder icon on `ground` for a group DM
@@ -1116,8 +1247,15 @@ impl<'a> crate::ctx::Ctx<'a> {
 
     /// An avatar of `size` with the decoration round it (a fifth larger,
     /// centred over its edge, as Discord draws it), playing while `play`,
-    /// and a presence dot ringed in `ring` at `dot`.
+    /// and a presence dot ringed in `ring` at `dot`. Streamer mode's cover
+    /// takes it whole, as a circle.
     pub fn face(self, face: Face<'_>) -> Element<'a, Message> {
+        let size = face.size;
+        let drawn = self.face_drawn(face);
+        self.private_shape(crate::privacy::Detail::Avatars, drawn, size)
+    }
+
+    fn face_drawn(self, face: Face<'_>) -> Element<'a, Message> {
         let Face {
             url,
             name,
@@ -1126,6 +1264,7 @@ impl<'a> crate::ctx::Ctx<'a> {
             opacity,
             decoration,
             play,
+            animate,
             dot,
             group,
             dot_size,
@@ -1133,6 +1272,7 @@ impl<'a> crate::ctx::Ctx<'a> {
             frame,
             initial,
             turn,
+            typing,
         } = face;
         let content = self.themes.content(
             &self.look.theme.id,
@@ -1207,14 +1347,19 @@ impl<'a> crate::ctx::Ctx<'a> {
                     self.group_placeholder(ground, avatar_size, radius, opacity)
                 }
                 (None, Some(GroupFace::Pair(pair))) => self.group_pair(pair, avatar_size, opacity),
-                _ => self.avatar_tinted_exact(
-                    url,
-                    name,
-                    key.unwrap_or(name),
-                    avatar_size,
-                    radius,
-                    opacity,
-                ),
+                _ => url
+                    .filter(|_| animate)
+                    .and_then(|url| self.moving_avatar(url, avatar_size, radius, opacity))
+                    .unwrap_or_else(|| {
+                        self.avatar_tinted_exact(
+                            url,
+                            name,
+                            key.unwrap_or(name),
+                            avatar_size,
+                            radius,
+                            opacity,
+                        )
+                    }),
             }
         };
         let avatar: Element<'a, Message> = match content.and_then(|content| content.avatars.ring) {
@@ -1239,7 +1384,7 @@ impl<'a> crate::ctx::Ctx<'a> {
             let reach = 3.0 + width;
             let side = size + reach * 2.0;
             let colour = crate::themes::argb(colour);
-            layers = layers.push(crate::controls::placed(
+            layers = layers.push(crate::widgets::Overhang::new(
                 container(iced::widget::Space::new())
                     .width(side)
                     .height(side)
@@ -1303,7 +1448,19 @@ impl<'a> crate::ctx::Ctx<'a> {
         {
             layers = layers.push(art);
         }
-        if let Some((presence, ring, at)) = dot
+        if let Some((ring, at)) = typing {
+            // Discord's pill takes the status's colour: the theme's live
+            // green and faint grey, as the dot has them.
+            let theme = self.look.theme;
+            let fill = match dot.map(|(presence, ..)| presence) {
+                Some(Presence::Idle) => hex(crate::paint::IDLE),
+                Some(Presence::DoNotDisturb) => hex(crate::paint::DND),
+                Some(Presence::Offline) => theme.faint,
+                Some(Presence::Online | Presence::Mobile) | None => theme.live,
+            };
+            let scale = dot_size.unwrap_or(16.0).max(1.0) / 16.0;
+            layers = layers.push(crate::typing::badge(fill, hex(ring), self.plays, scale, at));
+        } else if let Some((presence, ring, at)) = dot
             && let Some(dot) = self.mark(Mark::Dot(presence, ring))
         {
             // The phone stands 5 px taller than the dot.
@@ -1314,7 +1471,62 @@ impl<'a> crate::ctx::Ctx<'a> {
                 0.0
             };
             let at = Rectangle::new(Point::new(at.x, at.y - tall), Size::new(side, side + tall));
-            layers = layers.push(Pic::new(dot, square).at(at));
+            let picture = Pic::new(dot, square).at(at);
+            if matches!(presence, Presence::Online | Presence::DoNotDisturb)
+                && !self.layout.reduced_motion()
+            {
+                use crate::widgets::motion::{FADE, transition};
+                use iced::advanced::{Renderer as _, renderer::Quad};
+                let live = self.look.theme.live;
+                let danger = hex(0xf23f43);
+                let ring = hex(ring);
+                layers = layers.push(transition(
+                    picture,
+                    f32::from(presence == Presence::DoNotDisturb),
+                    FADE,
+                    crate::theme::Curve::EaseInOut,
+                    move |dnd, renderer, layout, draw| {
+                        if dnd <= 0.0 || dnd >= 1.0 {
+                            draw(renderer);
+                            return;
+                        }
+                        let unit = side / 16.0;
+                        let x = layout.child.x + at.x;
+                        let y = layout.child.y + at.y;
+                        // Over the avatar's picture, as the dot's own
+                        // picture is: in one layer, quads go under pictures.
+                        // A layer clips to its own bounds only: to the
+                        // list's viewport too, for a row half out of it.
+                        let Some(dot) = Rectangle::new(Point::new(x, y), Size::new(side, side))
+                            .intersection(&layout.viewport)
+                        else {
+                            return;
+                        };
+                        renderer.with_layer(dot, |renderer| {
+                            for (left, top, width, height, ink) in [
+                                (0.0, 0.0, 16.0, 16.0, ring),
+                                (3.0, 3.0, 10.0, 10.0, crate::theme::mix(danger, live, dnd)),
+                                (8.0 - 3.0 * dnd, 7.0, 6.0 * dnd, 2.0, ring),
+                            ] {
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(x + left * unit, y + top * unit),
+                                            Size::new(width * unit, height * unit),
+                                        ),
+                                        border: iced::Border::default()
+                                            .rounded(height * unit / 2.0),
+                                        ..Quad::default()
+                                    },
+                                    ink,
+                                );
+                            }
+                        });
+                    },
+                ));
+            } else {
+                layers = layers.push(picture);
+            }
         }
         layers.width(size).height(size).into()
     }
@@ -1327,6 +1539,35 @@ mod tests {
     use yapfast_core::themes::content::{Dither, Media};
 
     use super::{MediaLook, NativePixels, Player, apply_media};
+
+    #[test]
+    fn full_fit_queue_retries_visible_sizes_without_pinning_rejected_sources() {
+        let (mut fitter, _copies) = super::Fitter::new();
+        let (jobs, queue) = std::sync::mpsc::sync_channel(super::FIT_JOBS);
+        fitter.jobs = jobs;
+        let picture = Arc::new(super::Picture {
+            width: 1,
+            height: 1,
+            ..Default::default()
+        });
+        for width in 1..=1000 {
+            fitter.get(&picture, width, 1, false, MediaLook::default());
+        }
+        assert_eq!(fitter.asked.len(), super::FIT_JOBS);
+        assert_eq!(Arc::strong_count(&picture), super::FIT_JOBS + 1);
+        drop(queue.try_recv().unwrap());
+        fitter.get(&picture, 1000, 1, false, MediaLook::default());
+        assert_eq!(queue.try_iter().last().unwrap().0.1, 1000);
+    }
+
+    #[test]
+    fn the_renderer_reuses_the_decoders_allocation() {
+        let rgba = vec![200, 40, 10, 255];
+        let allocation = rgba.as_ptr();
+        let pixels = super::native_pixels(1, 1, rgba);
+        assert_eq!(pixels.bytes().as_ptr(), allocation);
+        assert_eq!(pixels.bytes(), [10, 40, 200, 255]);
+    }
 
     #[test]
     fn native_pixels_leave_as_straight_rgba() {
@@ -1420,6 +1661,31 @@ mod tests {
         assert!(player.due().is_some());
         assert!(player.next(Instant::now()).is_none(), "no frame to give");
         assert!(player.due().is_none(), "and none due");
+    }
+
+    #[test]
+    fn advance_steps_through_frames_and_loops() {
+        let gif = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testing/fixtures/gifs/hello.gif"
+        );
+        let picture = yapfast_core::chat::decode_picture_at(std::path::Path::new(gif), 220, 165)
+            .expect("decoded");
+        let total = picture.animation.as_ref().unwrap().delays.len();
+        let mut player = Player::new(&Arc::new(picture)).expect("it moves");
+        player.drop_frames();
+        let mut now = Instant::now();
+        for expected in 0..total {
+            let due = player.due().expect("due");
+            now = now.max(due);
+            let idx = player.advance(now).expect("advanced");
+            assert_eq!(idx, expected);
+        }
+        // Loops back to frame 0
+        let due = player.due().expect("due");
+        now = now.max(due);
+        let idx = player.advance(now).expect("advanced second loop");
+        assert_eq!(idx, 0);
     }
 
     #[test]

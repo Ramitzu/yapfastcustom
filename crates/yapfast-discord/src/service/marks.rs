@@ -35,6 +35,8 @@ impl ServerMarks {
         server: &Server,
         me: &str,
         roles: &[String],
+        pending: bool,
+        onboarding_needed: bool,
         unreads: &Unreads,
         now: u64,
     ) -> Self {
@@ -56,7 +58,7 @@ impl ServerMarks {
                 opened: false,
             });
         }
-        for thread in &server.threads {
+        for thread in server.threads.iter() {
             let access = server.access(thread, me, roles);
             let (muted, unread, mentions) = unreads.channel(&server.id, thread, access);
             channels.push(ChannelMarks {
@@ -77,6 +79,8 @@ impl ServerMarks {
             notifications: settings(server, unreads),
             suppress_everyone,
             suppress_roles,
+            pending,
+            onboarding_needed,
             channels,
         }
     }
@@ -91,7 +95,7 @@ impl ServerMarks {
             .text_channels
             .iter()
             .chain(&server.voice_channels)
-            .chain(&server.threads)
+            .chain(server.threads.iter())
             .zip(&self.channels)
             .enumerate();
         for (at, (channel, was)) in channels {
@@ -118,6 +122,8 @@ impl ServerMarks {
             notifications,
             suppress_everyone,
             suppress_roles,
+            pending: self.pending,
+            onboarding_needed: self.onboarding_needed,
             channels: changed.unwrap_or_else(|| self.channels.clone()),
         })
     }
@@ -147,7 +153,7 @@ mod tests {
             ..Default::default()
         };
         let unreads = Unreads::default();
-        let marks = ServerMarks::new(&server, "1", &["20".into()], &unreads, 0);
+        let marks = ServerMarks::new(&server, "1", &["20".into()], false, false, &unreads, 0);
         assert_eq!(marks.channels.len(), 3);
         assert_eq!(marks.unread(&server, &unreads, 0), None);
         // Read since: only that channel's marks change.

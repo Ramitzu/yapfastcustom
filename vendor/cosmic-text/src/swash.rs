@@ -3,8 +3,8 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use core::fmt;
-use swash::scale::{image::Content, ScaleContext};
 use swash::scale::{Render, Source, StrikeWith};
+use swash::scale::{ScaleContext, image::Content};
 use swash::zeno::{Format, Vector};
 
 use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
@@ -12,34 +12,73 @@ use crate::{CacheKey, CacheKeyFlags, Color, FontSystem, HashMap};
 pub use swash::scale::image::{Content as SwashContent, Image as SwashImage};
 pub use swash::zeno::{Angle, Command, Placement, Transform};
 
+/// Outline antialiasing for the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontSmoothing {
+    None,
+    #[default]
+    Grayscale,
+    Subpixel,
+}
+
+#[cfg(feature = "std")]
+static WINDOW_FONT_SMOOTHING: std::sync::OnceLock<FontSmoothing> = std::sync::OnceLock::new();
+
+/// Select the mode before creating the renderer.
+#[cfg(feature = "std")]
+pub fn set_window_font_smoothing(mode: FontSmoothing) {
+    let _ = WINDOW_FONT_SMOOTHING.set(mode);
+}
+
+/// The mode selected at startup.
+#[cfg(feature = "std")]
+pub fn window_font_smoothing() -> FontSmoothing {
+    WINDOW_FONT_SMOOTHING.get().copied().unwrap_or_default()
+}
+
+/// A scaler for `cache_key`'s glyphs of `font`, at the key's size and weight,
+/// every other axis at its default.
+fn scaler<'a>(
+    context: &'a mut ScaleContext,
+    font: &'a crate::Font,
+    cache_key: CacheKey,
+) -> swash::scale::Scaler<'a> {
+    // Yapfast port: the context keeps one buffer of variation coordinates for
+    // every font it scales, and `variations` only resizes it, so an axis this
+    // font has but the key doesn't set kept the last font's value. DM Sans's
+    // first axis is `opsz`, and a weight a Noto variable font put there drew
+    // DM Sans at a larger optical size: narrower, hinted to another pixel row.
+    let mut builder = context
+        .builder(font.as_swash())
+        .size(f32::from_bits(cache_key.font_size_bits))
+        .hint(!cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING))
+        .normalized_coords(core::iter::empty::<swash::NormalizedCoord>());
+    if let Some(variation) = font
+        .as_swash()
+        .variations()
+        .find_by_tag(swash::Tag::from_be_bytes(*b"wght"))
+    {
+        builder = builder.variations(core::iter::once(swash::Setting {
+            tag: swash::Tag::from_be_bytes(*b"wght"),
+            value: f32::from(cache_key.font_weight.0)
+                .clamp(variation.min_value(), variation.max_value()),
+        }));
+    }
+    builder.build()
+}
+
 fn swash_image(
     font_system: &mut FontSystem,
     context: &mut ScaleContext,
     cache_key: CacheKey,
+    mask_mode: FontSmoothing,
 ) -> Option<SwashImage> {
     let Some(font) = font_system.get_font(cache_key.font_id, cache_key.font_weight) else {
         log::warn!("did not find font {:?}", cache_key.font_id);
         return None;
     };
 
-    let variable_width = font
-        .as_swash()
-        .variations()
-        .find_by_tag(swash::Tag::from_be_bytes(*b"wght"));
-
-    // Build the scaler
-    let mut scaler = context
-        .builder(font.as_swash())
-        .size(f32::from_bits(cache_key.font_size_bits))
-        .hint(!cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
-    if let Some(variation) = variable_width {
-        scaler = scaler.variations(std::iter::once(swash::Setting {
-            tag: swash::Tag::from_be_bytes(*b"wght"),
-            value: f32::from(cache_key.font_weight.0)
-                .clamp(variation.min_value(), variation.max_value()),
-        }));
-    }
-    let mut scaler = scaler.build();
+    let mut scaler = scaler(context, &font, cache_key);
 
     // Compute the fractional offset-- you'll likely want to quantize this
     // in a real renderer
@@ -53,7 +92,7 @@ fn swash_image(
     };
 
     // Select our source order
-    Render::new(&[
+    let mut image = Render::new(&[
         // Color outline with the first palette
         Source::ColorOutline(0),
         // Color bitmap with best fit selection mode
@@ -62,7 +101,19 @@ fn swash_image(
         Source::Outline,
     ])
     // Select a subpixel format
-    .format(Format::Alpha)
+    .format(
+        if mask_mode == FontSmoothing::Subpixel
+            && !cache_key.flags.contains(CacheKeyFlags::PIXEL_FONT)
+        {
+            // A third of a pixel per channel, as ClearType samples. zeno
+            // moves the outline by these offsets, so red's positive one
+            // samples left of the pixel's centre, where an RGB panel's red
+            // stripe is; its stock `Format::Subpixel` (-0.3, 0, 0.3) is BGR.
+            Format::CustomSubpixel([1.0 / 3.0, 0.0, -1.0 / 3.0])
+        } else {
+            Format::Alpha
+        },
+    )
     // Apply the fractional offset
     .offset(offset)
     .transform(if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
@@ -74,7 +125,23 @@ fn swash_image(
         None
     })
     // Render the image
-    .render(&mut scaler, cache_key.glyph_id)
+    .render(&mut scaler, cache_key.glyph_id)?;
+    if image.content == Content::Mask {
+        match mask_mode {
+            FontSmoothing::None => {
+                for coverage in &mut image.data {
+                    *coverage = u8::from(*coverage >= 128) * 255;
+                }
+            }
+            FontSmoothing::Grayscale => {}
+            FontSmoothing::Subpixel => {
+                // Pixel fonts use equal RGB coverage in the four-byte mask atlas.
+                image.data = image.data.iter().flat_map(|&a| [a, a, a, 0]).collect();
+                image.content = Content::SubpixelMask;
+            }
+        }
+    }
+    Some(image)
 }
 
 fn swash_outline_commands(
@@ -89,12 +156,7 @@ fn swash_outline_commands(
         return None;
     };
 
-    // Build the scaler
-    let mut scaler = context
-        .builder(font.as_swash())
-        .size(f32::from_bits(cache_key.font_size_bits))
-        .hint(!cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING))
-        .build();
+    let mut scaler = scaler(context, &font, cache_key);
 
     // Scale the outline
     let mut outline = scaler
@@ -118,6 +180,7 @@ fn swash_outline_commands(
 /// Cache for rasterizing with the swash scaler
 pub struct SwashCache {
     context: ScaleContext,
+    mask_mode: FontSmoothing,
     pub image_cache: HashMap<CacheKey, Option<SwashImage>>,
     pub outline_command_cache: HashMap<CacheKey, Option<Box<[swash::zeno::Command]>>>,
 }
@@ -133,8 +196,21 @@ impl SwashCache {
     pub fn new() -> Self {
         Self {
             context: ScaleContext::new(),
+            mask_mode: FontSmoothing::Grayscale,
             image_cache: HashMap::default(),
             outline_command_cache: HashMap::default(),
+        }
+    }
+
+    /// Create a cache for the window's selected antialiasing mode.
+    #[cfg(feature = "std")]
+    pub fn for_window(supports_subpixel: bool) -> Self {
+        Self {
+            mask_mode: match window_font_smoothing() {
+                FontSmoothing::Subpixel if !supports_subpixel => FontSmoothing::Grayscale,
+                mode => mode,
+            },
+            ..Self::new()
         }
     }
 
@@ -144,7 +220,7 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> Option<SwashImage> {
-        swash_image(font_system, &mut self.context, cache_key)
+        swash_image(font_system, &mut self.context, cache_key, self.mask_mode)
     }
 
     /// Create a swash Image from a cache key, caching results
@@ -153,9 +229,9 @@ impl SwashCache {
         font_system: &mut FontSystem,
         cache_key: CacheKey,
     ) -> &Option<SwashImage> {
-        self.image_cache
-            .entry(cache_key)
-            .or_insert_with(|| swash_image(font_system, &mut self.context, cache_key))
+        self.image_cache.entry(cache_key).or_insert_with(|| {
+            swash_image(font_system, &mut self.context, cache_key, self.mask_mode)
+        })
     }
 
     /// Creates outline commands
@@ -230,5 +306,59 @@ impl SwashCache {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+
+    /// Yapfast port: a glyph rasterized after another variable font's comes
+    /// out as it does in a fresh context.
+    #[test]
+    fn a_glyph_keeps_none_of_the_last_fonts_axes() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(
+            include_bytes!("../../../assets/fonts/dm-sans/DMSans[opsz,wght].ttf").to_vec(),
+        );
+        let id = db.faces().next().expect("DM Sans loads").id;
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let font = fonts.get_font(id, fontdb::Weight::NORMAL).expect("DM Sans");
+        let glyph = font.as_swash().charmap().map('n');
+        let (key, _, _) = CacheKey::new(
+            id,
+            glyph,
+            14.0,
+            (0.0, 0.0),
+            fontdb::Weight::NORMAL,
+            CacheKeyFlags::empty(),
+        );
+        let fresh = swash_image(
+            &mut fonts,
+            &mut ScaleContext::new(),
+            key,
+            FontSmoothing::Grayscale,
+        )
+        .expect("an image");
+
+        // A context whose last font left DM Sans's first axis, `opsz`, at
+        // its maximum, as a weight-first variable font's weight does.
+        let mut context = ScaleContext::new();
+        context
+            .builder(font.as_swash())
+            .normalized_coords([1i16 << 14])
+            .build();
+        let after = swash_image(&mut fonts, &mut context, key, FontSmoothing::Grayscale)
+            .expect("an image");
+
+        assert_eq!(
+            (after.placement.left, after.placement.top),
+            (fresh.placement.left, fresh.placement.top)
+        );
+        assert_eq!(
+            (after.placement.width, after.placement.height),
+            (fresh.placement.width, fresh.placement.height)
+        );
+        assert!(after.data == fresh.data, "the glyph's pixels changed");
     }
 }

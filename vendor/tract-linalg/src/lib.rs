@@ -62,7 +62,7 @@ pub mod multithread;
 pub mod topology;
 pub use frame::weights::WeightType;
 pub use generic::{ScaleShiftAndRound, Scaler};
-use tract_data::internal::TensorView;
+use tract_data::internal::{TensorView, TensorViewMut};
 // An arch tree compiles when this build can run its kernels, and — for enumeration only —
 // when `foreign-inventory` asks for the others as well.
 #[cfg(any(target_arch = "x86_64", feature = "foreign-inventory"))]
@@ -110,6 +110,8 @@ pub enum BinOp {
     Mul,
     Sub,
     SubF,
+    Div,
+    DivF,
 }
 
 impl BinOp {
@@ -118,8 +120,16 @@ impl BinOp {
         match self {
             Sub => SubF,
             SubF => Sub,
+            Div => DivF,
+            DivF => Div,
             sym => *sym,
         }
+    }
+
+    /// Whether a matmul kernel can apply this operation in its fused epilogue. Division has
+    /// by-scalar and unicast kernels but no fused matmul form.
+    pub fn fuses_into_mmm(&self) -> bool {
+        !matches!(self, BinOp::Div | BinOp::DivF)
     }
 }
 
@@ -127,7 +137,7 @@ impl BinOp {
 /// binary layouts erase to -- [`by_scalar::ByScalarKer::bin`] broadcasts a one-element right
 /// operand, [`unicast::UnicastKer::bin`] walks a right operand of the same length -- so a caller
 /// holding one needs to know neither which layout nor which kernel answered.
-pub type BinFn = dyn Fn(&mut TensorView, &TensorView) -> TractResult<()> + Send + Sync;
+pub type BinFn = dyn Fn(&mut TensorViewMut, &TensorView) -> TractResult<()> + Send + Sync;
 use num_traits::*;
 use std::fmt::Debug;
 use std::ops::*;

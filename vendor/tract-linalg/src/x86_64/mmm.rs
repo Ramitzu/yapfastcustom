@@ -109,7 +109,7 @@ MMMExternKernel! { x86_64; fma_mmm_f32_32x1<f32>(32,1)@(256,4) isa(X86_64Avx, X8
     packing[2] = q40f16 => |k| k.with_packing(pq40_r32(), f16::packing(1));
     packing[3] = f16f16 => |k| k.with_packing(f16::packing(32), f16::packing(1));
     packing[4] = f16f32 => |k| k.with_packing(f16::packing(32), f32::packing(1));
-    packing[5] = f32f16 => |k| k.with_packing(f32::packing(32), f16::packing(1));
+    packing[5] = f32f16 => |k| k.with_packing(f32::packing(32).align(256), f16::packing(1));
 
     boost(FMA_F32_PEER)
     store(f16)
@@ -123,7 +123,9 @@ MMMExternKernel!(x86_64; fma_mmm_f32_32x3<f32>(32,3)@(256,4) isa(X86_64Avx, X86_
  store(f16)
 );
 
-MMMExternKernel!(x86_64; avx512_mmm_f32_128x1<f32>(128, 1)@(512,4) isa(X86_64Avx512f));
+MMMExternKernel!(x86_64; avx512_mmm_f32_128x1<f32>(128, 1)@(512,4) isa(X86_64Avx512f)
+    packing[1] = f16f32 => |k| k.with_packing(f16::packing(128).align(512), f32::packing(1).align(4));
+);
 MMMExternKernel!(x86_64; avx512_mmm_f32_16x1 <f32>( 16, 1)@(512,4) isa(X86_64Avx512f));
 MMMExternKernel!(x86_64; avx512_mmm_f32_16x12<f32>( 16,12)@(512,4) isa(X86_64Avx512f));
 MMMExternKernel!(x86_64; avx512_mmm_f32_16x8 <f32>( 16, 8)@(512,4) isa(X86_64Avx512f));
@@ -569,7 +571,8 @@ const X86_F32_CHOICES: &[KernelChoice] = &[
 
 /// n==1: below the widest matvec kernel's mr (128) the cost model picks a better-fitting kernel
 /// (16x1/32x1); at or above it the 128x1 is already optimal, so keep it. AMD has no
-/// n=1-calibrated mmv model yet, and keeps the fixed matvec dispatch.
+/// n=1-calibrated mmv model yet and keeps a fixed rule: 16x1 while the 128x1 would pad `m` to
+/// twice its size or more, as the 128x1 reads all 128 packed weight rows whatever `m` is.
 fn avx512_mmv_f32(suitable: &[Suitable], query: &Query) -> Option<&'static str> {
     match super::vendor() {
         super::Vendor::Intel => match query.m {
@@ -582,7 +585,7 @@ fn avx512_mmv_f32(suitable: &[Suitable], query: &Query) -> Option<&'static str> 
             _ => Some(avx512_mmm_f32_128x1.name.as_str()),
         },
         _ => match query.m {
-            Some(m) if m < 31 => Some(avx512_mmm_f32_16x1.name.as_str()),
+            Some(m) if m <= 64 => Some(avx512_mmm_f32_16x1.name.as_str()),
             _ => Some(avx512_mmm_f32_128x1.name.as_str()),
         },
     }
@@ -633,6 +636,45 @@ mod tests {
     use crate::frame::mmm::{AsInputValue, FusedSpec};
     use tract_data::internal::*;
 
+    /// f16 weights holding signed zeros, subnormals, the largest finite f16 and negatives, with
+    /// m off the tile.
+    #[test]
+    fn avx512_128x1_f16f32_special_values() -> TractResult<()> {
+        use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
+        let specials = [0.0f32, -0.0, 5.96e-8, -5.96e-8, 6.1e-5, 65504.0, -65504.0, -1.5, 0.333];
+        let m = 150;
+        for k in [1usize, 7, 37] {
+            let a: Vec<f32> = (0..m * k).map(|i| specials[i % specials.len()]).collect();
+            let b: Vec<f32> = (0..k).map(|i| ((i % 7) as f32 - 3.0) / 4.0).collect();
+            PackedPackedProblem::frame(&*avx512_mmm_f32_128x1, 1, m, 1, a, b).check()?;
+        }
+        Ok(())
+    }
+
+    /// With f16 weights a matrix-vector product must not pad a small `m` up to the 128x1 tile,
+    /// while a large `m` gets it.
+    #[test]
+    fn avx512_f16_weights_mmv_tile_follows_m() {
+        if !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let f16_weights = |m, k| Query {
+            weight: DatumType::F16.into(),
+            activation: DatumType::F32,
+            accumulators: tvec!(DatumType::F32),
+            store: None,
+            allow_extractor: true,
+            m: Some(m),
+            k: Some(k),
+            n: Some(1),
+        };
+        let dispatch = crate::MmmDispatch::native();
+        let (mmm, _, pe) = dispatch.pick(&f16_weights(32, 64)).unwrap();
+        assert!(mmm.nr() == 1 && mmm.mr() <= 32 && pe.is_none(), "m=32 got {}", mmm.name());
+        let (mmm, _, _) = dispatch.pick(&f16_weights(768, 256)).unwrap();
+        assert_eq!(mmm.name(), avx512_mmm_f32_128x1.name.as_str());
+    }
+
     #[test]
     fn avx512_128x1_add_unicast_with_strided_c() -> TractResult<()> {
         if !is_x86_feature_detected!("avx512f") {
@@ -676,8 +718,7 @@ mod tests {
         let c_spec = unsafe { ker.c_from_data_and_strides(4, (spatial * n) as isize, 1) };
 
         unsafe {
-            let c_view = c_backing.view_mut();
-            let c = c_spec.wrap(&c_view);
+            let c = c_spec.wrap(&mut c_backing.view_mut());
             let ops: TVec<FusedSpec> = tvec!(
                 FusedSpec::AddMatMul {
                     a: AsInputValue::Borrowed(&*pa0),
@@ -690,17 +731,15 @@ mod tests {
         }
 
         unsafe {
-            let c_view = c_backing.view_mut();
-            let c_for_unicast = c_spec.wrap(&c_view);
-            let c_for_store = c_spec.wrap(&c_view);
+            let c = c_spec.wrap(&mut c_backing.view_mut());
             let ops: TVec<FusedSpec> = tvec!(
                 FusedSpec::AddMatMul {
                     a: AsInputValue::Borrowed(&*pa1),
                     b: AsInputValue::Borrowed(&*pb1),
                     packing: 0,
                 },
-                FusedSpec::AddUnicast(c_for_unicast),
-                FusedSpec::Store(c_for_store),
+                FusedSpec::AddUnicast(c),
+                FusedSpec::Store(c),
             );
             ker.run(m, n, &ops)?;
         }
@@ -726,5 +765,21 @@ mod tests {
             m * n,
         );
         Ok(())
+    }
+
+    /// A matrix-vector product must not pad a small `m` up to the 128x1 tile, while a large
+    /// `m` keeps it.
+    #[test]
+    fn avx512_mmv_tile_follows_m() {
+        if !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let dispatch = crate::MmmDispatch::native();
+        let small = Query::plain(DatumType::F32, Some(32), Some(64), Some(1));
+        let (mmm, _, pe) = dispatch.pick(&small).unwrap();
+        assert!(mmm.nr() == 1 && mmm.mr() <= 32 && pe.is_none(), "m=32 got {}", mmm.name());
+        let large = Query::plain(DatumType::F32, Some(768), Some(256), Some(1));
+        let (mmm, _, _) = dispatch.pick(&large).unwrap();
+        assert_eq!(mmm.name(), avx512_mmm_f32_128x1.name.as_str());
     }
 }

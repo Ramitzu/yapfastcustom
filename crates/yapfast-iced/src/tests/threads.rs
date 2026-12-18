@@ -11,6 +11,25 @@ use yapfast_core::chat::ChatMessage;
 use super::{change, interact, preview, shows};
 use crate::thread::COMPOSER;
 
+#[test]
+fn creating_from_the_threads_popover_uses_its_channel() {
+    use crate::app::Message;
+    use crate::header_popovers::Event;
+    use yapfast_core::application::Action;
+    use yapfast_core::yapfast_discord::ready::permission;
+
+    let (mut app, _folder) = super::server::discord_server(
+        permission::CREATE_PUBLIC_THREADS | permission::READ_MESSAGE_HISTORY,
+        |_, _| {},
+    );
+    app.client.dispatch(Action::Open("discord:10:11".into()));
+    app.client.dispatch(Action::ShowThreads(true));
+    assert!(app.client.state().thread_list().is_some());
+    let _ = app.update(Message::Popover(Event::CreateThread));
+    assert!(app.client.state().new_thread().is_some());
+    assert!(app.client.state().thread_list().is_none());
+}
+
 /// The preview with a thread of its open channel, "Plans", beside it,
 /// holding one message.
 fn thread_beside() -> (crate::app::App, tempfile::TempDir) {
@@ -55,6 +74,27 @@ fn a_thread_beside_shows_its_messages_and_writes_in_its_own_room() {
         app.composer.draft.is_empty(),
         "the channel's draft stays its own"
     );
+}
+
+#[test]
+fn escape_with_everything_read_closes_the_thread_beside() {
+    let (mut app, _folder) = thread_beside();
+    assert!(app.aside.is_some());
+    let _ = app.update(crate::app::Message::Key(
+        keyboard::Key::Named(key::Named::Escape),
+        keyboard::Modifiers::empty(),
+    ));
+    assert!(app.client.state().aside.is_none(), "as Discord's sidebar");
+}
+
+#[test]
+fn page_keys_scroll_the_thread_beside_not_the_channel() {
+    let (mut app, _folder) = thread_beside();
+    let _ = app.update(crate::app::Message::Key(
+        keyboard::Key::Named(key::Named::PageUp),
+        keyboard::Modifiers::empty(),
+    ));
+    assert_eq!(app.timeline.from_end, 0.0, "the channel stays");
 }
 
 #[test]
@@ -384,8 +424,10 @@ fn a_pictures_menu_in_the_thread_beside_opens_with_its_messages_rows() {
             preview: None,
             preview_failed: false,
             placement: yapfast_core::chat::Placement::Message,
+            from_embed: false,
             spoiler: false,
             video: false,
+            audio: false,
             gif: None,
             url: Some("https://example.com/map.png".into()),
             description: None,
@@ -440,14 +482,17 @@ fn forum_post_open() -> (crate::app::App, tempfile::TempDir) {
             let forum = ready::server(&serde_json::json!({
                 "id": "10", "owner_id": "99", "properties": {"name": "Test"},
                 "roles": [{"id": "10", "name": "@everyone", "position": 0, "permissions": "0"}],
-                "channels": [{"id": "15", "type": 15, "name": "ideas", "position": 2}],
+                "channels": [{"id": "15", "type": 15, "name": "ideas", "position": 2,
+                    "available_tags": [{"id": "7", "name": "Suggestion"}]}],
                 "threads": [{"id": "45", "type": 11, "name": "Dark mode", "parent_id": "15",
+                             "owner_id": "1",
                              "guild_id": "10", "last_message_id": "45", "message_count": 1,
                              "thread_metadata": {"archived": false, "locked": false}}],
             }))
             .expect("the forum");
             server.text_channels.extend(forum.text_channels);
-            server.threads.extend(forum.threads);
+            std::sync::Arc::make_mut(&mut server.threads)
+                .extend(std::sync::Arc::unwrap_or_clone(forum.threads));
         },
     );
     app.client.dispatch(Action::Navigate(
@@ -466,6 +511,30 @@ fn forum_post_open() -> (crate::app::App, tempfile::TempDir) {
         })]);
     });
     (app, folder)
+}
+
+#[test]
+fn a_forum_posts_more_menu_opens_the_tag_editor() {
+    use yapfast_core::chat::{Command, DiscordCommand, ThreadEdit};
+    let (mut app, _folder) = forum_post_open();
+    let _ = crate::place_menus::open_thread_more(
+        &mut app,
+        "discord:10:45",
+        iced::Point::new(400.0, 60.0),
+    );
+    interact(&mut app, |ui| {
+        ui.click("Edit tags").expect("edit tags");
+    });
+    assert!(shows(&app, "Suggestion"));
+    interact(&mut app, |ui| {
+        ui.click("Suggestion").expect("select tag");
+        ui.click("Save").expect("save tags");
+    });
+    assert!(app.client.sent.iter().any(|command| matches!(
+        command,
+        Command::Discord(DiscordCommand::EditThread { room, edit: ThreadEdit::Tags(tags) })
+            if room == "discord:10:45" && tags == &["7"]
+    )));
 }
 
 #[test]
@@ -491,6 +560,21 @@ fn a_forum_post_opened_in_place_has_its_bar_under_the_header() {
         "the picker opens under the button"
     );
     let _ = crate::picker::close_picker(&mut app);
+    // Without Add Reactions, React to post is hidden.
+    change(&mut app, |state| {
+        if let Some(room) = state.rooms.iter_mut().find(|r| r.id == "discord:10:45") {
+            Arc::make_mut(room).reacts = yapfast_core::chat::Reacts::Existing;
+        }
+    });
+    assert!(
+        !shows(&app, "React to post"),
+        "React to post hides without Add Reactions"
+    );
+    change(&mut app, |state| {
+        if let Some(room) = state.rooms.iter_mut().find(|r| r.id == "discord:10:45") {
+            Arc::make_mut(room).reacts = yapfast_core::chat::Reacts::Any;
+        }
+    });
     // Following leaves the post.
     app.client.sent.clear();
     interact(&mut app, |ui| {
@@ -567,8 +651,9 @@ fn sidebar_connectors_curve_into_text_threads_and_forum_posts() {
         }))
         .expect("a forum and four threads");
         server.text_channels.extend(extra.text_channels);
-        server.threads.extend(extra.threads);
-        for thread in &mut server.threads {
+        std::sync::Arc::make_mut(&mut server.threads)
+            .extend(std::sync::Arc::unwrap_or_clone(extra.threads));
+        for thread in std::sync::Arc::make_mut(&mut server.threads) {
             thread.thread.as_mut().expect("thread details").joined = true;
         }
     });
@@ -684,4 +769,105 @@ fn sidebar_connectors_curve_into_text_threads_and_forum_posts() {
             );
         }
     }
+}
+
+#[test]
+fn a_forum_sorts_filters_by_tag_and_renders_gallery_layout() {
+    use yapfast_core::{application::Action, yapfast_discord::ready};
+    let (mut app, _folder) = super::server::discord_server(
+        ready::permission::READ_MESSAGE_HISTORY | ready::permission::SEND_MESSAGES,
+        |server, _| {
+            let mut forum = ready::server(&serde_json::json!({
+                "id": "10", "owner_id": "99", "properties": {"name": "Test"},
+                "roles": [{"id": "10", "name": "@everyone", "position": 0, "permissions": "0"}],
+                "channels": [
+                    {
+                        "id": "15", "type": 15, "name": "ideas", "position": 2,
+                        "available_tags": [
+                            {"id": "7", "name": "Bug", "emoji_id": null, "emoji_name": "🐛"},
+                            {"id": "8", "name": "Feature", "emoji_id": null, "emoji_name": "✨"},
+                        ],
+                    },
+                    {"id": "16", "type": 16, "name": "showcase", "position": 3},
+                ],
+                "threads": [
+                    {
+                        "id": "45", "type": 11, "name": "Crash fix", "parent_id": "15",
+                        "guild_id": "10", "last_message_id": "90", "applied_tags": ["7"],
+                        "message_count": 2, "thread_metadata": {"archived": false, "locked": false}
+                    },
+                    {
+                        "id": "55", "type": 11, "name": "Dark theme", "parent_id": "15",
+                        "guild_id": "10", "last_message_id": "55", "applied_tags": ["8"],
+                        "message_count": 1, "thread_metadata": {"archived": false, "locked": false}
+                    },
+                    {
+                        "id": "65", "type": 11, "name": "Screenshot", "parent_id": "16",
+                        "guild_id": "10", "last_message_id": "65", "applied_tags": [],
+                        "message_count": 0, "thread_metadata": {"archived": false, "locked": false}
+                    },
+                ],
+            }))
+            .expect("the forum and media channel");
+            for thread in std::sync::Arc::make_mut(&mut forum.threads) {
+                if let Some(meta) = thread.thread.as_deref_mut() {
+                    meta.joined = false;
+                }
+            }
+            server.text_channels.extend(forum.text_channels);
+            std::sync::Arc::make_mut(&mut server.threads)
+                .extend(std::sync::Arc::unwrap_or_clone(forum.threads));
+        },
+    );
+    app.client.dispatch(Action::Navigate(
+        yapfast_core::application::Navigation::Server("discord:10".into()),
+    ));
+    app.client
+        .dispatch(Action::SelectRoom("discord:10:15".into()));
+    let _ = app.sync();
+
+    assert!(shows(&app, "Sort & View"));
+    assert!(shows(&app, "Crash fix"));
+    assert!(shows(&app, "Dark theme"));
+
+    // Clicking a tag filter pill narrows the visible cards and shows Clear.
+    interact(&mut app, |ui| {
+        ui.click("Feature").expect("Feature tag filter");
+    });
+    assert!(shows(&app, "Dark theme"));
+    assert!(!shows(&app, "Crash fix"));
+    assert!(shows(&app, "Clear"));
+
+    // Clicking Clear restores all posts.
+    interact(&mut app, |ui| {
+        ui.click("Clear").expect("Clear filter button");
+    });
+    assert!(shows(&app, "Crash fix"));
+    assert!(shows(&app, "Dark theme"));
+
+    // Sort & View menu switches sort order and gallery view.
+    interact(&mut app, |ui| {
+        ui.click("Sort & View").expect("Sort & View button");
+    });
+    assert!(shows(&app, "Recently Active"));
+    assert!(shows(&app, "Date Posted"));
+    assert!(shows(&app, "Gallery View"));
+    interact(&mut app, |ui| {
+        ui.click("Gallery View").expect("Gallery View option");
+    });
+    assert!(app.client.state().forum().unwrap().gallery);
+    assert!(shows(&app, "Crash fix"));
+    assert!(shows(&app, "Dark theme"));
+
+    // Media channel opens in gallery view and only offers Sort (no List View).
+    app.client
+        .dispatch(Action::SelectRoom("discord:10:16".into()));
+    let _ = app.sync();
+    assert!(app.client.state().forum().unwrap().gallery);
+    assert!(shows(&app, "Screenshot"));
+    interact(&mut app, |ui| {
+        ui.click("Sort").expect("Sort button");
+    });
+    assert!(shows(&app, "Date Posted"));
+    assert!(!shows(&app, "List View"));
 }

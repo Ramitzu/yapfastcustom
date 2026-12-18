@@ -6,16 +6,33 @@ A person's row is built from `people.rs`: their face (avatar, decoration,
 presence), their name in its style (`NameInk`), and a line under it. The
 member list, the DMs, and the lists still to come build on it.
 
+- In a channel or group DM, the member list opens beside the chat at
+  1000 logical pixels or wider. Below that width it starts closed. The
+  header button opens it over the chat and closes it again. Resizing
+  keeps the choice and moves an open list between those two positions.
 - The member list (`members.rs`) shows role groups with
   their counts, the offline section, each member's decoration, nameplate,
   name style, server tag, role icon, boosting gem, timeout clock and
-  activity line; the nameplate and the decoration play under the pointer
+  activity line (one's own row shows what this account shares now, the
+  Spotify it follows or the game it found, since Discord's list doesn't
+  send that back, and is made again when that changes); the nameplate
+  and the decoration play under the pointer
   or while their card is open. Over the list, a server's Activity panel
   shows the first three cards of Discord's activity feed (what each person
   plays, listens to or watches, and since when); its eye hides the cards,
   kept in `layout.json`, and its arrow opens the whole feed. Under it a
-  note says the list is loading, why it failed, or that no one else has
-  joined. Hidden (its toggle off, a thread or search in its place), the
+  note and placeholder rows show while the list loads. The rows fade into
+  the roster when it arrives. The note also reports a failure or an empty
+  roster. A Discord server channel's list is sized to everyone in it, a
+  line for each row of Discord's list (`AppState::member_rows`), with a
+  placeholder row (a face's circle and a name's bar; a circle in a grid or
+  the collapsed strip) for each row Discord hasn't sent; 50 ms after it
+  stops scrolling it tells the core the rows in view, and Discord sends
+  their ranges (see `docs/discord/messages.md`). In the list layout, visible arrivals and departures fade as the
+  roster changes (Discord's list has no such fade). Someone who left
+  keeps their row's place while it fades out, and the rows under it move
+  up once it's gone, so no row slides under a fading one. Online and Do
+  Not Disturb dots transition in colour and shape. Hidden (its toggle off, a thread or search in its place), the
   list keeps no lines, cards or pictures and builds none as the roster
   changes; shown again, it's built as the roster is then.
 - A DM's row (`sidebar/dms.rs`) shows the person's face (or for a group DM
@@ -73,18 +90,23 @@ member list, the DMs, and the lists still to come build on it.
   with View full bio, the roles, the connections when Appearance's "Show
   connections on profile cards" is on (`Prefs.card_connections`, the
   floating card only, drawn by the full profile's `connections`), and a box
-  that messages them. The full
+  that messages them. Right-click an avatar on a profile card or click it
+  in the full profile to open it in the image viewer. The full
   profile (`full.rs`) has the card down its left, with Friends, Message and
   More under the name, Member Since, Friends Since, the roles, connections
   and the note (saved on Enter, and as the profile closes, grows or goes
   to another person; Escape puts back what was kept), and its tabs on the
-  right: Board, Activity (with recent activity), Wishlist, Mutual Friends and
+  right: Board, Activity (the voice card of the call they're in first,
+  `profile::activity::voice_card`, then recent activity), Wishlist, Mutual
+  Friends (with a search over more than eight) and
   Mutual Servers (a server clicked shows its card over the profile:
   its banner and icon, name, members and
-  channels, their nickname there, and Go to server), the tab settled as
+  channels, their nickname there, and Go to server; clicking its icon
+  opens it in the image viewer), the tab settled as
   the profile opens or goes to another person, so a Board that comes with
   Discord's answer doesn't take over, rows the shape of
-  what's coming while Discord hasn't said, and Discord's words while a tab is empty. A one-to-one DM has the
+  what's coming while Discord hasn't said, and Discord's words while a tab is empty. A mutual tab
+  asks only for the pictures of the rows its scroll shows (`rows_shown`). A one-to-one DM has the
   card docked beside it, with what the DM list knows of them now, and
   View Full Profile at its foot, a 40 px button; the docked card of a
   private profile (not this account's own) has a "Private Profile" bar, 32
@@ -108,8 +130,9 @@ member list, the DMs, and the lists still to come build on it.
 - A server tag on a message or a profile card (`tag_card.rs`) opens a
   card about its server beside it, 300 px
   wide: the server's icon, name and tag at once where this account is in
-  it, then what `GET /guilds/{id}/profile` says (online and members,
-  "Est." and the month, the description), Discord's words for a private
+  it, then what `GET /guilds/{id}/profile` says (a banner or its colour
+  across the top, online and members, "Est." and the month, the
+  description, its words as pills), Discord's words for a private
   or unknown server with a retry, and Go to Server, which goes there.
   Escape or a click outside closes it. See
   [server tags](../discord/people.md#profiles).
@@ -160,27 +183,34 @@ member list, the DMs, and the lists still to come build on it.
   `Unsaved` bar offers Reset and Save Changes, which waits while a text is
   too long or a picture is read. Escape ends the editing, closes what's
   open, then the editor.
-- The friends list (`friends/`, the Requests screen in `friends/requests.rs`), from Friends on the DM home: the
+- The friends list (`friends/`, the Requests screen in
+  `friends/requests.rs`) opens on the Online tab when Discord starts on
+  the DM home. It can also be opened from Friends in the sidebar. The
   header's Online, All and Pending tabs (Pending goes to Requests), Add Friend, which
   takes the list's place with Discord's Add Friend page (below), and at its end a button for a
   new group DM, which opens the same chooser as a new message; under it,
   once some account is blocked or ignored, a note that they are in the
-  settings ("Go to Settings"; closed by its x for the session), a search box with a magnifier, a heading
+  settings ("Go to Settings"). Dismissing the note hides it for this
+  Discord account on this device across restarts. Below it are a search
+  box with a magnifier, a heading
   ("Online" or "All Friends", an em dash and the count), and each friend
   with their presence, voice channel (a click goes to it) and status,
   their avatar decoration (animated while pointed at), ruled apart from 6 px in to
   20 px short of the right, with a message button and a kebab that opens
   their menu; a click opens their DM, a right click their menu. Only
-  the rows in view are built. With the conversation at least 1000 px wide,
-  Active Now (`active_now.rs`) stands beside it: friends together in a
+  the rows in view are built. In a window wider than 1200 px,
+  Active Now (`active_now.rs`) stands beside it, in a column 30% of the
+  page wide, from 360 to 420 px: friends together in a
   voice channel, in one game party, or each doing something Discord can
   name, a card each, made as Discord's `NowPlayingViewStore` makes them,
   only while the list shows and has that room (narrower, none are made,
   timed or fetched for; the Add Friend page has none); a card's head
   opens its person's menu, a voice channel's row the channel. Its column
-  is a shade darker than the conversation, each card 16 px round with a
-  lighter head, the person's status dot on their avatar, no rules between
-  rows, rows at least 83 px tall and a game's icon 24 px.
+  lies on the conversation's ground, as the member list does, and takes a
+  theme's art or glass for the members surface rather than hiding it, each
+  card 16 px round with a lighter head, the person's status dot on their
+  avatar, no rules between rows, rows at least 83 px tall and a game's
+  icon 24 px.
 - Requests: friend requests and message requests, a person's on one row
   with Accept and Ignore (or Cancel for those sent) and their latest
   message, which opens the conversation, with its time today on the clock

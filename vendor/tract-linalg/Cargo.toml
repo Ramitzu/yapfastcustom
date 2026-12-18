@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "tract-linalg"
-version = "0.23.10"
+version = "0.23.11"
 authors = ["Mathieu Poumeyrol <kali@zoy.org>"]
 build = "build.rs"
 include = [
@@ -143,6 +143,11 @@ harness = false
 [[bench]]
 name = "erf"
 path = "benches/erf.rs"
+harness = false
+
+[[bench]]
+name = "f16_mat_vec"
+path = "benches/f16_mat_vec.rs"
 harness = false
 
 [[bench]]
@@ -291,7 +296,7 @@ version = "1.10"
 optional = true
 
 [dependencies.tract-data]
-version = "=0.23.10"
+version = "=0.23.11"
 
 [dev-dependencies.core_affinity]
 version = "0.8.0"

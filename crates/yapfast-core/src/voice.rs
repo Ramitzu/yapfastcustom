@@ -70,13 +70,19 @@ pub struct Participant {
 #[derive(Clone, Debug)]
 pub struct Sharing {
     pub phase: SharePhase,
+    pub resolution: Resolution,
+    pub source_size: Option<(u32, u32)>,
+    /// The source confirmed by the capture worker.
+    pub source_title: Option<Arc<str>>,
+    /// The stream is using CPU H264 after GPU encoding failed.
+    pub gpu_encoding_fallback: bool,
     /// What's being shared, as the UI previews it.
     pub frames: Arc<crate::frames::Frames>,
     /// Who watches it, by user id, as Discord lists them.
     pub viewers: Vec<String>,
 }
 
-/// Watching someone's stream in the call.
+/// Watching someone's stream in the call; a call watches any number at once.
 #[derive(Clone, Debug)]
 pub struct Watching {
     /// Their user id, as in [`Participant::id`].
@@ -95,16 +101,40 @@ pub struct Watching {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Resolution {
+    P480,
     P720,
     #[default]
     P1080,
+    P1440,
     /// The screen's own size, up to 4K.
     Source,
 }
 
+impl Resolution {
+    /// The largest outgoing frame. A source of another shape fits inside it.
+    pub const fn bounds(self) -> (u32, u32) {
+        match self {
+            Self::P480 => (854, 480),
+            Self::P720 => (1280, 720),
+            Self::P1080 => (1920, 1080),
+            Self::P1440 => (2560, 1440),
+            Self::Source => (3840, 2160),
+        }
+    }
+}
+
+/// A Linux playback application as the sound server identifies it. Several
+/// programs can use the same binary (for example Electron), and several
+/// playback streams can belong to one application.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+pub struct PlaybackApp {
+    pub name: String,
+    pub program: Option<String>,
+}
+
 /// Audio shared with Go Live. A window's id means nothing after a restart,
 /// so its application is remembered by its program ([`State::stream_app`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamAudio {
     Off,
@@ -112,18 +142,28 @@ pub enum StreamAudio {
     All,
     /// The application owning this window, including its child processes.
     Window(u64),
+    /// Matching playback streams, even when they start after going live.
+    Playback(Arc<PlaybackApp>),
 }
 
 /// How a screen is shared: chosen before going live, and remembered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct StreamQuality {
     pub resolution: Resolution,
-    /// Frames a second: 15, 30 or 60.
+    /// Frames a second. Plugins can choose rates outside the menu presets.
     pub fps: u32,
     /// A sharper picture from more of the encoder's work, at about twice
     /// the CPU.
     #[serde(default)]
     pub high_quality: bool,
+    /// A quality-oriented preset on the hardware encoder when available.
+    #[serde(default)]
+    pub gpu_high_quality: bool,
+}
+
+impl StreamQuality {
+    /// Rates offered before going live and when changing a running stream.
+    pub const FRAME_RATES: [u32; 4] = [5, 15, 30, 60];
 }
 
 impl Default for StreamQuality {
@@ -132,6 +172,7 @@ impl Default for StreamQuality {
             resolution: Resolution::P1080,
             fps: 30,
             high_quality: false,
+            gpu_high_quality: false,
         }
     }
 }
@@ -288,7 +329,7 @@ pub struct State {
     /// not received this device's audio key.
     pub warning: Option<String>,
     pub sharing: Option<Sharing>,
-    pub watching: Option<Box<Watching>>,
+    pub watching: Vec<Watching>,
     /// How the next screen share is sent.
     pub quality: StreamQuality,
     pub stream_audio: StreamAudio,
@@ -304,6 +345,8 @@ pub struct State {
     /// The call's connection, while it measures how it's doing, and how
     /// good it is.
     pub link: Option<Link>,
+    /// The Discord voice gateway host, while connected.
+    pub server_host: Option<Arc<str>>,
     pub link_quality: Quality,
     /// Media leaves end-to-end encrypted.
     pub end_to_end: bool,
@@ -365,13 +408,14 @@ impl Default for State {
             error: None,
             warning: None,
             sharing: None,
-            watching: None,
+            watching: Vec::new(),
             quality: StreamQuality::default(),
             stream_audio: StreamAudio::default(),
             stream_app: None,
             camera_phase: CameraPhase::Off,
             can_film: false,
             link: None,
+            server_host: None,
             link_quality: Quality::Unknown,
             end_to_end: false,
             soundboard: None,
@@ -394,7 +438,7 @@ impl State {
     /// is remembered by its program, where the system names it.
     pub(crate) fn share_audio(&mut self, audio: StreamAudio) {
         self.stream_audio = audio;
-        self.stream_app = match audio {
+        self.stream_app = match self.stream_audio {
             StreamAudio::Window(window) => {
                 crate::audio_io::window_programs(&[window]).pop().flatten()
             }
@@ -411,10 +455,11 @@ impl State {
         self.unmute_on_undeafen = false;
         self.warning = None;
         self.sharing = None;
-        self.watching = None;
+        self.watching.clear();
         self.camera_phase = CameraPhase::Off;
         self.can_film = false;
         self.link = None;
+        self.server_host = None;
         self.link_quality = Quality::Unknown;
         self.end_to_end = false;
         self.soundboard = None;
@@ -440,12 +485,19 @@ pub enum Command {
     Camera(String),
     /// Turn this account's camera on or off in the call.
     Video(bool),
-    /// Share a screen or window with Discord's Go Live, at this quality,
-    /// which is remembered for next time.
-    GoLive(StreamQuality),
+    /// Share a screen or window with Discord's Go Live.
+    GoLive {
+        /// The quality preference remembered for next time.
+        quality: StreamQuality,
+        /// The resolution applied to this source.
+        effective_resolution: Resolution,
+    },
     /// Change outgoing audio without restarting the video. The choice is
     /// remembered for next time.
     StreamAudio(StreamAudio),
+    /// Change one quality setting on an active stream.
+    StreamResolution(Resolution),
+    StreamFps(u32),
     /// Share the screen or window picked last in place of the one shared,
     /// keeping the stream; in a Wayland session, what the system's dialog picks.
     SwitchLive,
@@ -459,7 +511,8 @@ pub enum Command {
     FavoriteSound(String, bool),
     /// Watch the participant with this id's stream.
     Watch(String),
-    StopWatching,
+    /// Stop watching the stream of the participant with this id.
+    StopWatching(String),
     /// Remove memberships this device left in voice channels, for example
     /// after Yapfast was killed. Ignored during a call.
     LeaveStale,
@@ -614,7 +667,8 @@ async fn worker(
                 )
                 .await;
                 if let Err(error) = result {
-                    state.error = Some(error.to_string());
+                    let ended = "Voice ended. Join again to reconnect.";
+                    state.error = Some(said(&error.to_string(), ended, ended));
                 }
                 state.disconnected();
                 trim_after_call();
@@ -717,8 +771,8 @@ pub(crate) struct Chosen {
     audio: ChosenAudio,
 }
 
-/// The stream's audio as it's kept: an application by its program's name,
-/// as a window's id means nothing after a restart.
+/// Keep Linux playback identities and Windows program names across restarts.
+/// A window's id is valid only for the life of that window.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ChosenAudio {
@@ -726,11 +780,13 @@ enum ChosenAudio {
     #[default]
     All,
     Application(String),
+    Playback(Arc<PlaybackApp>),
 }
 
 impl ChosenAudio {
     fn of(state: &State) -> Self {
-        match (state.stream_audio, &state.stream_app) {
+        match (&state.stream_audio, &state.stream_app) {
+            (StreamAudio::Playback(app), _) => Self::Playback(app.clone()),
             (StreamAudio::Off, _) => Self::Off,
             (_, Some(program)) => Self::Application(program.clone()),
             _ => Self::All,
@@ -745,6 +801,7 @@ impl ChosenAudio {
             Self::Off => (StreamAudio::Off, None),
             Self::All => (StreamAudio::All, None),
             Self::Application(program) => (StreamAudio::All, Some(program)),
+            Self::Playback(app) => (StreamAudio::Playback(app), None),
         }
     }
 }
@@ -841,9 +898,79 @@ pub(crate) fn device_id(guid: &str, name: &str) -> String {
 /// Marks a device id made from the device's name.
 pub const NAMED: &str = "name:";
 
+/// What the voice panel says for `error`. Yapfast's own messages are
+/// sentences and show as they are; a library's or the system's words, such
+/// as PipeWire's "error input enum formats: No such file or directory" or
+/// "No such file or directory (os error 2)", go to the log, and the panel
+/// says `missing` when they name a device that isn't there, or `failed`.
+pub fn said(error: &str, failed: &str, missing: &str) -> String {
+    if is_sentence(error) {
+        return error.to_owned();
+    }
+    let gone = [
+        "No such file or directory",
+        "No such device",
+        "No such entity",
+        "not found",
+    ]
+    .iter()
+    .any(|words| error.contains(words));
+    tracing::warn!(error, gone, "said plainly in the voice panel");
+    if gone { missing } else { failed }.to_owned()
+}
+
+/// Whether `text` is one of Yapfast's messages: a capitalised sentence with
+/// its stop, and no error code. A library's words start lowercase, as in
+/// `context: cause` chains, or lack the stop.
+fn is_sentence(text: &str) -> bool {
+    text.chars().next().is_some_and(char::is_uppercase)
+        && text.ends_with(['.', '!', '?'])
+        && !text.contains("(os error")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_voice_panel_says_a_libraries_error_plainly() {
+        let camera = |error| {
+            said(
+                error,
+                "Could not start your camera.",
+                "No camera found. Connect one and try again.",
+            )
+        };
+        // Yapfast's own sentences stay as they are.
+        assert_eq!(
+            camera("Could not start your camera. It may be in use by another app."),
+            "Could not start your camera. It may be in use by another app."
+        );
+        assert_eq!(
+            camera("Lost the stream: the server went away."),
+            "Lost the stream: the server went away."
+        );
+        // PipeWire's and the system's words don't reach the panel.
+        assert_eq!(
+            camera("error input enum formats: No such file or directory"),
+            "No camera found. Connect one and try again."
+        );
+        assert_eq!(
+            camera("could not open the video frames file: No such file or directory (os error 2)"),
+            "No camera found. Connect one and try again."
+        );
+        assert_eq!(
+            camera("No such entity"),
+            "No camera found. Connect one and try again."
+        );
+        assert_eq!(
+            camera("error alloc buffers: Invalid argument"),
+            "Could not start your camera."
+        );
+        assert_eq!(camera("Input/output error"), "Could not start your camera.");
+        assert_eq!(camera("task 12 panicked"), "Could not start your camera.");
+        assert_eq!(camera(""), "Could not start your camera.");
+    }
 
     #[test]
     fn devices_without_a_guid_are_known_by_name_and_choices_stay_on_disk() {
@@ -860,6 +987,7 @@ mod tests {
                 resolution: Resolution::Source,
                 fps: 60,
                 high_quality: true,
+                gpu_high_quality: true,
             },
             ..Default::default()
         };
@@ -878,6 +1006,9 @@ mod tests {
         .unwrap();
         assert_eq!(Chosen::read(&path).quality, StreamQuality::default());
         assert_eq!(Chosen::read(&path).audio, ChosenAudio::All);
+        let before_gpu: StreamQuality =
+            serde_json::from_str(r#"{"resolution":"p1080","fps":30,"high_quality":true}"#).unwrap();
+        assert!(before_gpu.high_quality && !before_gpu.gpu_high_quality);
         std::fs::write(&path, b"not json").unwrap();
         assert!(Chosen::read(&path).speaker.is_none());
     }
@@ -922,6 +1053,13 @@ mod tests {
         assert_eq!(kept(&state), (StreamAudio::All, None));
         state.share_audio(StreamAudio::Off);
         assert_eq!(kept(&state), (StreamAudio::Off, None));
+        let music = StreamAudio::Playback(Arc::new(PlaybackApp {
+            name: "Music".into(),
+            program: Some("player".into()),
+        }));
+        state.share_audio(music.clone());
+        assert_eq!(kept(&state), (music, None));
+
         // A window's id isn't kept: its application is, and until the share
         // menu finds a window of it everything is shared.
         state.stream_audio = StreamAudio::Window(42);

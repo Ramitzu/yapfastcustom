@@ -5,7 +5,8 @@ fn var(k: &str) -> String {
 }
 
 fn target_is_windows_arm64_msvc() -> bool {
-    env::var("CARGO_CFG_TARGET_ARCH") == Ok("aarch64".to_string())
+    env::var("CARGO_CFG_TARGET_FAMILY") == Ok("windows".to_string())
+        && env::var("CARGO_CFG_TARGET_ARCH") == Ok("aarch64".to_string())
         && env::var("CARGO_CFG_TARGET_ENV") == Ok("msvc".to_string())
 }
 
@@ -15,11 +16,21 @@ fn use_masm() -> bool {
         && !target_is_windows_arm64_msvc()
 }
 
+fn target_is_elf() -> bool {
+    let os = var("CARGO_CFG_TARGET_OS");
+    var("CARGO_CFG_TARGET_FAMILY").split(',').any(|f| f == "unix")
+        && !matches!(os.as_str(), "macos" | "ios" | "tvos" | "watchos" | "visionos")
+}
+
 fn arm64_cc() -> cc::Build {
     let mut build = cc::Build::new();
-    if target_is_windows_arm64_msvc() {
+    let compiler = build.get_compiler();
+
+    if target_is_windows_arm64_msvc() && !(compiler.is_like_clang() || compiler.is_like_clang_cl())
+    {
         build.compiler("clang");
     }
+
     build
 }
 
@@ -760,7 +771,10 @@ fn preprocess_file(
 
     match tmpl.render(&ctx) {
         Ok(rendered) => {
-            let rendered = if msvc { strip_comments(&rendered) } else { rendered };
+            let mut rendered = if msvc { strip_comments(&rendered) } else { rendered };
+            if target_is_elf() {
+                rendered.push_str("\n.section .note.GNU-stack,\"\",%progbits\n");
+            }
             fs::write(&output, rendered).unwrap();
         }
         Err(e) => {
@@ -823,7 +837,7 @@ fn make_extern_kernel_decl_macro(out_dir: &path::Path, suffix: &str) {
     macro_rules! extern_kernel {
         (fn $name: ident($($par_name:ident : $par_type: ty ),*) -> $rv: ty) => {
             paste! {
-                unsafe extern "C" { pub fn [<$name _ _suffix>]($(par_name: $par_type),*) -> $rv; }
+                unsafe extern "C" { pub fn [<$name _ _suffix>]($($par_name: $par_type),*) -> $rv; }
                 pub use [<$name _ _suffix>] as $name;
             }
         }

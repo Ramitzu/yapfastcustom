@@ -11,7 +11,8 @@
 //! - `dm.rs`, a DM's call: its invitation above the messages, a call
 //!   ringing elsewhere, and the question before switching calls;
 //! - `corner.rs`, the stream or camera kept in a corner while the call is
-//!   off screen, and the large tile full screen.
+//!   off screen, and the large tile full screen;
+//! - `popout.rs`, a tile popped out into a window of its own.
 //!
 //! The tiles are the kit's [`crate::tile`]; a frame is drawn by
 //! [`crate::video`].
@@ -20,6 +21,7 @@ pub mod corner;
 pub mod details;
 pub mod dm;
 pub mod dock;
+pub mod popout;
 pub(crate) mod popups;
 pub mod stage;
 
@@ -37,7 +39,6 @@ use yapfast_core::{
 #[cfg(test)]
 pub use details::LinkEvent;
 pub use details::Tab as LinkTab;
-pub use popups::Volumes;
 pub use popups::device_rows;
 #[cfg(test)]
 pub use popups::{Listing, ShareEvent};
@@ -45,20 +46,75 @@ pub use stage::{Focus, speaking};
 
 use crate::app::{App, Message};
 
+// Give 0–100% as much room as 100–400%. Each point of boost takes one
+// track unit, so each point below 100% takes three.
+const VOLUME_MIDDLE: u32 = yapfast_core::volume::MAX_PERCENT as u32 - 100;
+
+fn volume_position(percent: u32) -> u32 {
+    if percent <= 100 {
+        percent * VOLUME_MIDDLE / 100
+    } else {
+        VOLUME_MIDDLE + (percent - 100)
+    }
+}
+
+fn volume_percent(position: u32) -> u32 {
+    if position <= VOLUME_MIDDLE {
+        (position * 100 + VOLUME_MIDDLE / 2) / VOLUME_MIDDLE
+    } else {
+        100 + (position - VOLUME_MIDDLE)
+    }
+}
+
+/// Call and device volumes share a track. Only the handle and the mark
+/// use track positions. The label and events use the saved percentage.
+pub(crate) fn volume_slider<'a>(
+    label: impl Into<std::borrow::Cow<'a, str>>,
+    percent: u32,
+    change: impl Fn(u32) -> Message + 'a,
+) -> crate::controls::Slider<'a, Message> {
+    let percent = percent.min(u32::from(yapfast_core::volume::MAX_PERCENT));
+    crate::controls::slider(
+        label,
+        volume_position(percent),
+        2 * VOLUME_MIDDLE,
+        move |at| change(volume_percent(at)),
+    )
+    .mark_at(VOLUME_MIDDLE)
+    .shown(format!("{percent}%"))
+}
+
+#[test]
+fn volume_slider_centers_normal_volume_and_preserves_saved_percentages() {
+    let end = volume_position(400);
+    assert_eq!(
+        [0, 1, 2, 3, 4].map(|i| volume_percent(i * end / 4)),
+        [0, 50, 100, 250, 400]
+    );
+    for percent in 0..=400 {
+        assert_eq!(volume_percent(volume_position(percent)), percent);
+    }
+}
+
 /// The call's own state in the window: what the stage shows large, its
 /// scroll, what's open, the corner picture, the ring.
 #[derive(Default)]
 pub struct Call {
     pub focus: Option<Focus>,
-    /// Whose stream was watched as the window last looked, so a new one
-    /// starts large.
-    pub watched: Option<String>,
+    /// The large stream's zoom, from the wheel and drags over it.
+    pub stream_zoom: crate::media_zoom::StreamZoom,
+    /// Whose streams were watched as the window last looked, so one
+    /// watched in place of another starts large.
+    pub watched: Vec<String>,
     /// The large tile over the whole window.
     pub full: bool,
     /// The voice channels whose strip of members under a large tile is
     /// hidden: kept for each channel while Yapfast runs, through leaving
     /// and joining again, as Discord's client keeps it.
     pub members_hidden: HashSet<String>,
+    pub hide_own_camera: bool,
+    pub hide_non_video: bool,
+    last_stream_audio: Option<voice::StreamAudio>,
     /// How far the stage is scrolled, and the tile the pointer is on, by its
     /// place.
     pub scrolled: f32,
@@ -68,6 +124,10 @@ pub struct Call {
     pub spot: Cell<Rectangle>,
     /// The device list open in a device menu.
     pub listing: bool,
+    /// The soundboard slider's position while it is being adjusted.
+    pub soundboard_volume: Option<u32>,
+    /// The DM call whose region picker is open.
+    pub region_picker: Option<String>,
     /// The share menu's choices, once its sources are listed; while
     /// they're being listed, which listing the menu waits for, by its
     /// count (`listings`), so one answering after a cancel opens nothing.
@@ -86,6 +146,8 @@ pub struct Call {
     /// The call was connected as the window last looked: it unmutes or
     /// deafens on joining once.
     pub ready: bool,
+    /// Push-to-talk activated its sound and has not yet played deactivation.
+    pub ptt_sounded: bool,
     /// The microphone's level while the input menu shows it, read as
     /// its meter is drawn.
     pub meter: Option<InputMeter>,
@@ -108,6 +170,8 @@ pub struct Call {
     /// whether the desktop had it so already, in which case leaving keeps
     /// it so.
     pub screen: Option<(iced::window::Id, bool)>,
+    /// The tiles popped out, each in a window of its own.
+    pub popouts: Vec<popout::Popout>,
 }
 
 /// The corner picture's grip held: where the pointer took it, and how wide
@@ -125,6 +189,8 @@ pub enum Popup {
     Output,
     Share,
     Soundboard,
+    SoundboardVolume,
+    MoreOptions,
     /// The connection's details, from the signal.
     Link,
 }
@@ -135,19 +201,36 @@ pub enum Event {
     /// A voice channel's Join, or a DM's call joined.
     Join(String),
     Leave,
+    ToggleRegionPicker(String),
+    SetRegion(String, String),
     Mute,
     Deafen,
     Camera,
     /// The dock's noise suppression, off or back on.
     Noise,
     StopSharing,
+    StreamQuality,
+    StreamSettings,
+    InviteToVoice,
     Watch(String),
-    StopWatching,
+    /// Start watching multiple streams on someone's tile: theirs beside
+    /// those watched, leaving what's large.
+    WatchAlongside(String),
+    /// Stop watching someone's stream, by their id.
+    StopWatching(String),
     /// A tile shown large, by its place, or none.
     Focus(Option<usize>),
     Full(bool),
+    /// The wheel over the large stream: its notches, and where the
+    /// pointer is from the tile's middle as a part of its size.
+    ZoomStream(f32, iced::Vector),
+    /// A drag over the large stream while it's closer, as a part of the
+    /// tile's size.
+    PanStream(iced::Vector),
     /// The bottom participant strip hidden or shown while a tile is large.
     ToggleMembers,
+    ToggleOwnCamera,
+    ToggleNonVideo,
     Scrolled(f32),
     Point(usize, bool),
     /// A control's popup, opened above it, or the open one closed.
@@ -161,6 +244,7 @@ pub enum Event {
     /// A device menu's volume, the microphone's or the speakers', and
     /// whether it's the drag's last.
     DeviceVolume(bool, u32, bool),
+    SoundboardVolume(u32, bool),
     Suppressor(yapfast_core::noise::Suppressor),
     /// A soundboard sound played for everyone, heard here first, or starred.
     Play(String),
@@ -168,10 +252,32 @@ pub enum Event {
     Favorite(String, bool),
     /// Someone's voice or stream volume in their menu, and whether it's the
     /// drag's last.
-    Volume(bool, u32, bool),
+    Volume(yapfast_core::volume::Kind, u32, bool),
     /// Someone in a call right clicked, by the call's room and their id,
     /// where in the window.
     Person(String, String, Point),
+    /// A right click on a stage tile opens its participant or stream menu.
+    TileMenu(String, String, Focus, Point),
+    /// A tile popped out into a window of its own, from its menu.
+    PopOut(Focus),
+    /// The pop-out's tile right clicked, in that window.
+    PopoutMenu(iced::window::Id, String, String, Point),
+    /// The pop-out's Return button: the window closes, its tile back in
+    /// the call.
+    PopoutReturn(iced::window::Id),
+    /// The pop-out's Stay On Top, on or off.
+    PopoutOnTop(iced::window::Id),
+    /// The pointer onto the pop-out's tile, or off it.
+    PopoutPoint(iced::window::Id, bool),
+    /// The pop-out laid out at this size.
+    PopoutResized(iced::window::Id, iced::Size),
+    /// The wheel and a drag over the pop-out's stream, as over the large
+    /// stream's (`ZoomStream`, `PanStream`).
+    PopoutZoom(iced::window::Id, f32, iced::Vector),
+    PopoutPan(iced::window::Id, iced::Vector),
+    /// The zoom controls' magnifiers and slider: the stream in the
+    /// pop-out's window, or the stage's large one, at this scale.
+    ZoomTo(Option<iced::window::Id>, f32),
     /// Someone's stream from their LIVE in the sidebar.
     ShowPerson(String, String),
     /// Someone's row in a voice channel clicked: their card, at the
@@ -217,7 +323,31 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
     let voice = &app.client.state().voice;
     let action = match event {
         Event::Join(room) => Action::RequestJoinVoice(room),
-        Event::Leave => Action::Voice(Command::Leave),
+        Event::Leave => {
+            app.call.region_picker = None;
+            Action::Voice(Command::Leave)
+        }
+        Event::ToggleRegionPicker(room) => {
+            if app.call.region_picker.as_ref() == Some(&room) {
+                app.call.region_picker = None;
+                return Task::none();
+            }
+            app.call.region_picker = Some(room);
+            Action::LoadCallRegions
+        }
+        Event::SetRegion(room, region) => {
+            app.call.region_picker = None;
+            Action::SetCallRegion { room, region }
+        }
+        Event::ToggleOwnCamera | Event::ToggleNonVideo => {
+            if matches!(event, Event::ToggleOwnCamera) {
+                app.call.hide_own_camera = !app.call.hide_own_camera;
+            } else {
+                app.call.hide_non_video = !app.call.hide_non_video;
+            }
+            app.call.pointed = None;
+            return call_sync(app);
+        }
         Event::Mute => Action::Voice(Command::Mute(!voice.muted)),
         Event::Deafen => Action::Voice(Command::Deafen(!voice.deafened)),
         // A click while the camera starts cancels it.
@@ -229,8 +359,27 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             return Task::none();
         }
         Event::StopSharing => Action::Voice(Command::StopLive),
-        Event::Watch(user) => Action::Voice(Command::Watch(user)),
-        Event::StopWatching => Action::Voice(Command::StopWatching),
+        Event::StreamQuality => return popups::share::open_quality(app),
+        Event::StreamSettings => return popups::share::open_stream_settings(app),
+        Event::InviteToVoice => {
+            let Some(room) = voice.room.clone() else {
+                return Task::none();
+            };
+            popups::close_popup(app);
+            Action::OpenInvite(room)
+        }
+        // A click on a stream's tile shows it large; with Shift it's
+        // watched beside those watched, as in Discord's client.
+        Event::Watch(user) => {
+            app.call.focus = Some(Focus::Stream(user.clone()));
+            if app.modifiers.shift() {
+                Action::WatchAlongside(user)
+            } else {
+                Action::Voice(Command::Watch(user))
+            }
+        }
+        Event::WatchAlongside(user) => Action::WatchAlongside(user),
+        Event::StopWatching(user) => Action::Voice(Command::StopWatching(user)),
         Event::Focus(place) => {
             crate::call::stage::focus_tile(app, place);
             return Task::none();
@@ -239,6 +388,14 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             app.call.full = full && app.call.focus.is_some();
             app.call.pointed = None;
             crate::call::stage::place_videos(app);
+            return Task::none();
+        }
+        Event::ZoomStream(notches, at) => {
+            app.call.stream_zoom.wheel(notches, at);
+            return Task::none();
+        }
+        Event::PanStream(by) => {
+            app.call.stream_zoom.pan(by);
             return Task::none();
         }
         Event::ToggleMembers => {
@@ -300,6 +457,14 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             crate::call::popups::device::device_volume(app, input, value, done);
             return Task::none();
         }
+        Event::SoundboardVolume(value, done) => {
+            let draft = &mut app.call.soundboard_volume;
+            if !done {
+                *draft = Some(value);
+                return Task::none();
+            }
+            Action::SoundboardVolume(draft.take().unwrap_or(value) as f32)
+        }
         Event::Suppressor(suppressor) => {
             choose_suppressor(app, suppressor);
             return Task::none();
@@ -307,12 +472,68 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
         Event::Play(sound) => Action::Voice(Command::Soundboard(sound)),
         Event::Preview(sound) => Action::Voice(Command::PreviewSound(sound)),
         Event::Favorite(sound, on) => Action::Voice(Command::FavoriteSound(sound, on)),
-        Event::Volume(stream, value, done) => {
-            crate::call::popups::person::person_volume(app, stream, value, done);
+        Event::Volume(kind, value, done) => {
+            crate::call::popups::person::person_volume(app, kind, value, done);
             return Task::none();
         }
         Event::Person(room, user, at) => {
-            return crate::call::popups::person::open_voice_menu(app, room, user, at);
+            return crate::call::popups::person::open_voice_menu(app, None, None, room, user, at);
+        }
+        Event::TileMenu(room, user, tile, at) => {
+            return crate::call::popups::person::open_voice_menu(
+                app,
+                None,
+                Some(tile),
+                room,
+                user,
+                at,
+            );
+        }
+        Event::PopOut(tile) => return popout::open(app, tile),
+        Event::PopoutMenu(id, room, user, at) => {
+            let place = popout::find(app, id).map(|popout| (id, popout.size));
+            return crate::call::popups::person::open_voice_menu(app, place, None, room, user, at);
+        }
+        Event::PopoutReturn(id) => return popout::close(app, id),
+        Event::PopoutOnTop(id) => return popout::on_top(app, id),
+        Event::PopoutPoint(id, pointed) => {
+            if let Some(popout) = popout::find_mut(app, id) {
+                popout.pointed = pointed;
+            }
+            return Task::none();
+        }
+        Event::PopoutResized(id, size) => {
+            let Some(popout) = popout::find_mut(app, id) else {
+                return Task::none();
+            };
+            if popout.size != size {
+                popout.size = size;
+                crate::call::stage::place_videos(app);
+            }
+            return Task::none();
+        }
+        Event::PopoutZoom(id, notches, at) => {
+            if let Some(popout) = popout::find_mut(app, id) {
+                popout.zoom.wheel(notches, at);
+            }
+            return Task::none();
+        }
+        Event::PopoutPan(id, by) => {
+            if let Some(popout) = popout::find_mut(app, id) {
+                popout.zoom.pan(by);
+            }
+            return Task::none();
+        }
+        Event::ZoomTo(window, scale) => {
+            match window {
+                Some(id) => {
+                    if let Some(popout) = popout::find_mut(app, id) {
+                        popout.zoom.set(scale);
+                    }
+                }
+                None => app.call.stream_zoom.set(scale),
+            }
+            return Task::none();
         }
         Event::ShowPerson(room, user) => Action::ShowVoicePerson { room, user },
         Event::Profile(user) => {
@@ -418,22 +639,31 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
 
 /// After the core's state changed: a new stream starts large, the call
 /// unmutes or deafens as it connects, as the next one should, a call
-/// rings while one does, and the frames follow what shows.
-pub fn call_sync(app: &mut App) {
-    for sound in app.client.take_sounds() {
-        play(app, sound);
+/// rings while one does, a pop-out whose tile went closes, and the frames
+/// follow what shows.
+pub fn call_sync(app: &mut App) -> Task<Message> {
+    for (sound, share) in app.client.take_sounds() {
+        play_at(app, sound, share);
     }
     let voice = &app.client.state().voice;
-    let watching = voice
+    let watching: Vec<String> = voice
         .watching
-        .as_ref()
-        .map(|watching| watching.user.clone());
+        .iter()
+        .map(|watching| watching.user.clone())
+        .collect();
     if watching != app.call.watched {
-        if let Some(user) = &watching {
-            app.call.focus = Some(Focus::Stream(user.clone()));
-        } else if matches!(&app.call.focus, Some(Focus::Stream(user)) if app.call.watched.as_ref() == Some(user))
+        // As Discord's client: a stream watched in place of another shows
+        // large; one beside others doesn't, unless a click on its tile
+        // showed it. One stopped while large leaves the grid.
+        if let [only] = watching.as_slice()
+            && !app.call.watched.contains(only)
+        {
+            app.call.focus = Some(Focus::Stream(only.clone()));
+            app.call.stream_zoom = crate::media_zoom::StreamZoom::default();
+        } else if matches!(&app.call.focus, Some(Focus::Stream(user)) if app.call.watched.contains(user) && !watching.contains(user))
         {
             app.call.focus = None;
+            app.call.stream_zoom = crate::media_zoom::StreamZoom::default();
         }
         app.call.watched = watching;
     }
@@ -458,33 +688,159 @@ pub fn call_sync(app: &mut App) {
         app.call.details.pointed = false;
     }
     let voice = &app.client.state().voice;
+    if app.call.region_picker.is_some()
+        && (!voice.active()
+            || app.call.region_picker != voice.room
+            || app.call.popup != Some(Popup::MoreOptions))
+    {
+        app.call.region_picker = None;
+    }
+    if app.call.popup == Some(Popup::MoreOptions) && !stage::stage_shown(app) {
+        popups::close_popup(app);
+    }
+    let voice = &app.client.state().voice;
+    if !voice.active()
+        || voice.muted
+        || voice.deafened
+        || app.layout.voice.input_mode != crate::layout::InputMode::PushToTalk
+    {
+        app.call.ptt_sounded = false;
+    }
+    // Change Stream and the audio switch can both mute a stream. Either
+    // way, turning sound back on must keep the same application's audio.
+    if voice.sharing.is_none() {
+        app.call.last_stream_audio = None;
+    } else if voice.stream_audio != voice::StreamAudio::Off
+        && app.call.last_stream_audio.as_ref() != Some(&voice.stream_audio)
+    {
+        app.call.last_stream_audio = Some(voice.stream_audio.clone());
+    }
     if !voice.active() {
         app.call.full = false;
-        if matches!(app.call.popup, Some(Popup::Share | Popup::Soundboard))
-            || app.call.share_listing.is_some()
+        if matches!(
+            app.call.popup,
+            Some(Popup::Share | Popup::Soundboard | Popup::SoundboardVolume | Popup::MoreOptions)
+        ) || app.call.share_listing.is_some()
         {
             crate::call::popups::close_popup(app);
         }
     }
     crate::call::stage::keep_focus(app);
+    let closed = popout::close_gone(app);
     crate::call::dock::time_call(app);
     ring(app);
     crate::call::stage::place_videos(app);
+    closed
+}
+
+/// Plays the push-to-talk activate or deactivate sound on key transitions
+/// while in a call in push-to-talk mode.
+pub fn push_to_talk(app: &mut App, held: bool) {
+    let voice = &app.client.state().voice;
+    let active = voice.active()
+        && app.layout.voice.input_mode == crate::layout::InputMode::PushToTalk
+        && !voice.muted
+        && !voice.deafened
+        && !yapfast_core::push_to_talk::muting();
+    if held {
+        if active && !app.call.ptt_sounded {
+            app.call.ptt_sounded = true;
+            play(app, Sound::PttActivate);
+        }
+    } else if std::mem::take(&mut app.call.ptt_sounded) && voice.active() {
+        play(app, Sound::PttDeactivate);
+    }
 }
 
 /// One of Yapfast's sounds, as loud as Voice's settings say, unless a
 /// call is deafened.
 pub(crate) fn play(app: &App, sound: Sound) {
+    play_at(app, sound, 1.0);
+}
+
+/// [`play`] at `share` of its loudness, as a plugin gating a notification
+/// may ask (`notification_pre_show` `volume`).
+pub(crate) fn play_at(app: &App, sound: Sound, share: f32) {
     let voice = &app.client.state().voice;
     if voice.active() && voice.deafened && !matches!(sound, Sound::Deafen | Sound::Undeafen) {
         return;
     }
-    yapfast_core::sounds::play(
-        app.layout.voice.sound_set,
-        sound,
-        app.layout.voice.sound_gain(sound),
-        voice.speaker.as_deref(),
-    );
+    // Streamer mode's Disable Sounds, as Discord's: none of Yapfast's cues.
+    if crate::privacy::sounds_silenced(app) {
+        return;
+    }
+    // A plugin with `sounds.replace` plays its own for the events it names,
+    // or another of Yapfast's, as loud and on the speakers Yapfast's own
+    // would be, at the share of that its replacement asks; else the sound
+    // plays as Settings → Sounds has it ([`heard`]).
+    #[cfg(feature = "plugins")]
+    {
+        let replaced = app
+            .client
+            .state()
+            .plugins
+            .as_ref()
+            .and_then(|plugins| plugins.sound_for(yapfast_core::sounds::event_name(sound)));
+        let gain = app.layout.voice.sound_gain(sound)
+            * share.clamp(0.0, 1.0)
+            * replaced.as_ref().map_or(1.0, |replaced| {
+                yapfast_core::sounds::gain(replaced.volume.unwrap_or(100))
+            });
+        let speaker = voice.speaker.as_deref();
+        match heard(&app.layout.voice, replaced.as_ref(), sound) {
+            Heard::PluginFile(file) => {
+                yapfast_core::sounds::play_replaced(file.to_vec(), gain, speaker);
+            }
+            Heard::OwnFile(samples) => yapfast_core::sounds::play_decoded(samples, gain, speaker),
+            Heard::Set(sound) => {
+                yapfast_core::sounds::play(app.layout.voice.sound_set, sound, gain, speaker);
+            }
+        }
+    }
+    #[cfg(not(feature = "plugins"))]
+    app.layout
+        .voice
+        .play_sound_at(sound, voice.speaker.as_deref(), share);
+}
+
+/// What plays for one of Yapfast's sounds. A plugin's replacement
+/// (`sounds.replace`, its manifest's `sounds`) comes before the person's
+/// Custom sound set (Settings → Sounds): its file plays even where the
+/// person chose a file of their own for that sound. A replacement that names
+/// another of Yapfast's sounds plays that sound as the person set it, their
+/// own file for it included. With no plugin's, the person's own file plays
+/// while the Custom set has it, else the theme's or the sound set's.
+#[cfg(feature = "plugins")]
+#[derive(Debug, PartialEq)]
+pub(crate) enum Heard {
+    /// The plugin's sound file: its own, its manifest's, or one the person
+    /// picked for it on the plugin's page.
+    PluginFile(Arc<[u8]>),
+    /// The person's own file for the sound, from the Custom set.
+    OwnFile(Arc<[i16]>),
+    /// The sound as the theme or the sound set plays it.
+    Set(Sound),
+}
+
+#[cfg(feature = "plugins")]
+pub(crate) fn heard(
+    voice: &crate::layout::Voice,
+    replaced: Option<&yapfast_core::plugins::bridge::supervisor_account::ReplacedSound>,
+    sound: Sound,
+) -> Heard {
+    use yapfast_core::plugins::bridge::supervisor_account::Replacement;
+    let sound = match replaced.map(|replaced| &replaced.with) {
+        Some(Replacement::File(file)) => return Heard::PluginFile(file.clone()),
+        Some(Replacement::Builtin(name)) => Sound::ALL
+            .into_iter()
+            .find(|other| yapfast_core::sounds::event_name(*other) == *name)
+            .unwrap_or(sound),
+        None => sound,
+    };
+    match voice.custom_file(sound) {
+        Some(samples) => Heard::OwnFile(samples.clone()),
+        None => Heard::Set(sound),
+    }
 }
 
 /// Out of a call, the account's toggles mute or deafen the next one, or
@@ -572,7 +928,13 @@ pub(crate) fn choose_suppressor(app: &mut App, suppressor: yapfast_core::noise::
 /// A call ringing this account rings until it's answered or stops.
 fn ring(app: &mut App) {
     let state = app.client.state();
-    if ringing(state).next().is_none() || state.do_not_disturb() {
+    // A room whose calls a plugin keeps quiet (`voice.ignore_call`) rings
+    // nothing; the call still shows.
+    #[cfg(feature = "plugins")]
+    let rings = ringing(state).any(|room| !state.plugin_quiet_calls.contains(&room.id));
+    #[cfg(not(feature = "plugins"))]
+    let rings = ringing(state).next().is_some();
+    if !rings || state.do_not_disturb() {
         app.call.ringer = None;
     } else if app.call.ringer.is_none() {
         app.call.ringer = yapfast_core::ring::Ringer::start(
@@ -636,5 +998,110 @@ pub fn signal_ink(theme: &crate::theme::Theme, quality: voice::Quality) -> iced:
         voice::Quality::Average => theme.accent,
         voice::Quality::Fine => theme.live,
         voice::Quality::Unknown => theme.muted,
+    }
+}
+
+/// The person's Custom sounds (Settings → Sounds) and a plugin's
+/// `sounds.replace` for the same sound: the plugin's file plays over the
+/// person's; a plugin naming another of Yapfast's sounds plays that one as
+/// the person set it; with no plugin's, the person's file plays.
+#[cfg(all(test, feature = "plugins"))]
+mod custom_and_plugin_sounds {
+    use std::sync::Arc;
+
+    use yapfast_core::{
+        plugins::bridge::supervisor_account::{ReplacedSound, Replacement},
+        sounds::Sound,
+        themes::media::SoundSlot,
+    };
+
+    use super::{Heard, heard};
+    use crate::custom_sounds::Choice;
+
+    /// Voice's settings with the Custom set on and the person's own file
+    /// for `sound`.
+    fn own_file_for(sound: Sound) -> (crate::layout::Voice, Arc<[i16]>) {
+        let own: Arc<[i16]> = vec![7, -7, 7, -7].into();
+        let mut voice = crate::layout::Voice {
+            custom_sound_set: Some(true),
+            ..Default::default()
+        };
+        voice
+            .custom_sounds
+            .insert(SoundSlot::of_sound(sound), own.clone());
+        (voice, own)
+    }
+
+    fn replaced(with: Replacement) -> ReplacedSound {
+        ReplacedSound {
+            plugin: yapfast_plugin_api::PluginId::parse("org.example.sounds").expect("an id"),
+            with,
+            volume: None,
+        }
+    }
+
+    #[test]
+    fn a_plugin_s_file_plays_over_the_person_s_own() {
+        let (voice, own) = own_file_for(Sound::Message);
+        assert_eq!(
+            heard(&voice, None, Sound::Message),
+            Heard::OwnFile(own),
+            "no plugin: the person's file"
+        );
+        let file: Arc<[u8]> = b"RIFF plugin".to_vec().into();
+        assert_eq!(
+            heard(
+                &voice,
+                Some(&replaced(Replacement::File(file.clone()))),
+                Sound::Message
+            ),
+            Heard::PluginFile(file),
+            "the plugin's file, though the person chose one of their own"
+        );
+    }
+
+    #[test]
+    fn a_plugin_naming_another_sound_plays_it_as_the_person_set_it() {
+        let (mut voice, own) = own_file_for(Sound::Mention);
+        // Message, replaced by Mention, plays the person's file for Mention.
+        assert_eq!(
+            heard(
+                &voice,
+                Some(&replaced(Replacement::Builtin("mention"))),
+                Sound::Message
+            ),
+            Heard::OwnFile(own)
+        );
+        // Mention set back to its default plays the set's Mention.
+        voice
+            .custom_sound_choices
+            .insert(SoundSlot::of_sound(Sound::Mention), Choice::Default);
+        assert_eq!(
+            heard(
+                &voice,
+                Some(&replaced(Replacement::Builtin("mention"))),
+                Sound::Message
+            ),
+            Heard::Set(Sound::Mention)
+        );
+    }
+
+    #[test]
+    fn with_the_custom_set_off_the_person_s_file_rests() {
+        let (mut voice, _) = own_file_for(Sound::Message);
+        voice.custom_sound_set = Some(false);
+        assert_eq!(
+            heard(&voice, None, Sound::Message),
+            Heard::Set(Sound::Message)
+        );
+        let file: Arc<[u8]> = b"RIFF plugin".to_vec().into();
+        assert_eq!(
+            heard(
+                &voice,
+                Some(&replaced(Replacement::File(file.clone()))),
+                Sound::Message
+            ),
+            Heard::PluginFile(file)
+        );
     }
 }

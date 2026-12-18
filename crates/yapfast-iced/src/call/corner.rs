@@ -8,7 +8,7 @@
 
 use iced::{
     Alignment, Background, Color, Element, Length, Padding, Point, Rectangle, Size, gradient,
-    widget::{Space, column, container, mouse_area, pin, stack, text},
+    widget::{Space, column, container, mouse_area, pin, row, stack, text},
 };
 use yapfast_core::voice::SharePhase;
 
@@ -31,13 +31,11 @@ use crate::{
 const MARGIN: f32 = 16.0;
 const RADIUS: f32 = 8.0;
 
-/// The widths its grip drags it between, as Discord's picture in picture
-/// for a video (200 to 960 px, and 20 px past that while it's dragged), the
-/// step it settles on when let go (40 px), the shape it keeps (a 16:9
-/// picture, as [`CORNER`] is, 320 px wide as Discord's), and the square of
-/// it its grip takes.
+/// The width its grip drags it to at least (200 px), the step it settles on
+/// when let go (40 px), the shape it keeps (a 16:9 picture, as [`CORNER`]
+/// is, 320 px wide as Discord's), and the square of it its grip takes. How
+/// wide it may grow past 200 px is the window's own room, and nothing else.
 const LEAST: f32 = 200.0;
-const MOST: f32 = 960.0;
 const STEP: f32 = 40.0;
 const SHAPE: f32 = CORNER.height / CORNER.width;
 const GRIP: f32 = 22.0;
@@ -50,18 +48,26 @@ pub fn corner_size(app: &App) -> Size {
     let wanted = app.layout.corner_width.unwrap_or(CORNER.width);
     let room = room(app);
     let width = if app.call.resize.is_some() {
-        wanted.clamp(LEAST, (MOST + 20.0).min(room).max(LEAST))
+        wanted.clamp(LEAST, room.max(LEAST))
     } else {
-        wanted.min(settle(room))
+        wanted.min(settle_most(room))
     };
     let width = on_pixels(app, width);
     Size::new(width, on_pixels(app, width * SHAPE))
 }
 
-/// A width as Discord settles one when its grip is let go: to the nearest
-/// 40 px, within 200 and 960.
+/// A width as Discord settles one when its grip is let go: on the nearest
+/// 40 px step, no narrower than 200 px.
 fn settle(width: f32) -> f32 {
-    ((width / STEP).round() * STEP).clamp(LEAST, MOST)
+    ((width / STEP).round() * STEP).max(LEAST)
+}
+
+/// The widest the picture settles on in a window with `room` to spare: the
+/// last 40 px step within it, no narrower than 200 px.
+fn settle_most(room: f32) -> f32 {
+    ((room / STEP).floor() * STEP)
+        .max(LEAST)
+        .min(room.max(LEAST))
 }
 
 /// A length in the app's units as the window's pixels have it: the picture
@@ -75,7 +81,7 @@ fn on_pixels(app: &App, length: f32) -> f32 {
 
 /// The widest the window has room for: right of the conversation, below
 /// the header.
-fn room(app: &App) -> f32 {
+pub(crate) fn room(app: &App) -> f32 {
     let left = crate::conversation::chat_left(app) + MARGIN;
     let top = header::HEIGHT + MARGIN;
     (app.window.width - MARGIN - left).min((app.window.height - MARGIN - top) / SHAPE)
@@ -148,17 +154,18 @@ pub(super) fn resize_to(app: &mut App, at: Point) {
     } else {
         resize.from.x - at.x
     };
-    app.layout.corner_width = Some((resize.width + across).clamp(LEAST, MOST + 20.0));
+    app.layout.corner_width =
+        Some((resize.width + across).clamp(LEAST, (room(app) + 20.0).max(LEAST)));
 }
 
-/// The grip let go: the picture settles on the nearest 40 px within 200
-/// and 960 and the window's room, as Discord's does; that width is kept
-/// for the next window, and the frames the picture shows are made at it.
+/// The grip let go: the picture settles on the nearest 40 px within 200 px
+/// and the window's room, as Discord's does; that width is kept for the
+/// next window, and the frames the picture shows are made at it.
 pub(super) fn let_go(app: &mut App) {
     let dragged = corner_size(app).width;
     app.call.resize = None;
     if app.layout.corner_width.is_some() {
-        app.layout.corner_width = Some(settle(dragged).min(settle(room(app))));
+        app.layout.corner_width = Some(settle(dragged).min(settle_most(room(app))));
     }
     crate::layout::store(app.client.root(), "corner_width", app.layout.corner_width);
     crate::call::stage::place_videos(app);
@@ -171,21 +178,33 @@ pub fn corner_view(app: &App) -> Option<Element<'_, Message>> {
     let voice = &app.client.state().voice;
     let (title, status, key, live, stop, viewers) = match pip {
         Pip::None => return None,
-        Pip::Watched => {
-            let watching = voice.watching.as_ref()?;
+        Pip::Watched(index) => {
+            let person = voice.participants.get(index)?;
+            let watching = voice
+                .watching
+                .iter()
+                .find(|watching| watching.user == person.id)?;
             (
                 format!("{}'s screen", watching.name),
-                crate::call::stage::watch_status(app),
-                format!("stream:{}", watching.user),
+                crate::call::stage::watch_status(app, watching),
+                crate::call::stage::stream_key(&watching.user),
                 false,
-                Some((Icon::X, "Stop watching", Event::StopWatching)),
+                Some((
+                    Icon::X,
+                    "Stop watching",
+                    Event::StopWatching(watching.user.clone()),
+                )),
                 crate::call::stage::stream_viewers(app, &watching.viewers, Some(&watching.user)),
             )
         }
         Pip::Shared => {
             let sharing = voice.sharing.as_ref()?;
             (
-                "Your screen".to_owned(),
+                sharing
+                    .source_title
+                    .as_deref()
+                    .unwrap_or("Your screen")
+                    .to_owned(),
                 share_status(voice).to_owned(),
                 OWN_SCREEN.to_owned(),
                 sharing.phase == SharePhase::Live,
@@ -216,6 +235,11 @@ pub fn corner_view(app: &App) -> Option<Element<'_, Message>> {
             .center(Length::Fill)
             .into()
     });
+    let content = if pip == Pip::Shared && live && !app.shell.focused {
+        crate::call::stage::paused_share_preview(content)
+    } else {
+        content
+    };
     let mut base = stack![content].width(size.width).height(size.height);
     if live {
         let activity_themed = app
@@ -244,15 +268,19 @@ pub fn corner_view(app: &App) -> Option<Element<'_, Message>> {
             .add_stop(1.0, tile::SHADE)
             .into(),
     );
+    let quality = pip == Pip::Shared && live;
     let mut over = stack![
         pin(container(
-            text(title)
-                .size(14)
-                .font(BOLD)
-                .color(Color::WHITE)
-                .wrapping(text::Wrapping::None),
+            app.ctx().cover(
+                crate::privacy::Detail::DisplayNames,
+                text(title)
+                    .size(14)
+                    .font(BOLD)
+                    .color(Color::WHITE)
+                    .wrapping(text::Wrapping::None)
+            ),
         )
-        .width(size.width - 72.0)
+        .width(size.width - if quality { 96.0 } else { 72.0 })
         .height(24)
         .clip(true)
         .align_y(Alignment::Center))
@@ -261,18 +289,28 @@ pub fn corner_view(app: &App) -> Option<Element<'_, Message>> {
     ];
     over = over.width(size.width).height(size.height);
     if let Some((icon, label, event)) = stop {
-        over = over.push(
-            container(tile::glass_button(
+        let mut actions = row![].spacing(6);
+        if quality {
+            actions = actions.push(app.ctx().spot(tile::glass_button(
                 app.look(),
-                icon,
-                label,
-                Message::Call(event),
-            ))
-            .padding(8)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::End),
+                Icon::Ellipsis,
+                "Stream Quality",
+                Message::Call(Event::StreamQuality),
+            )));
+        }
+        actions = actions.push(tile::glass_button(
+            app.look(),
+            icon,
+            label,
+            Message::Call(event),
+        ));
+        over = over.push(
+            container(actions)
+                .padding(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::End),
         );
     }
     let dragging = app.call.drag.is_some() || app.call.resize.is_some();
@@ -392,13 +430,16 @@ pub fn clip_viewer(app: &App) -> Option<Element<'_, Message>> {
     let screen = crate::widgets::RightPress::new(screen, move |_| {
         Message::Image(crate::image_viewer::Event::Menu(item.clone(), index, true))
     });
-    let name = app
-        .client
-        .state()
-        .message(&video.item)
-        .and_then(|message| message.attachments.get(video.index))
-        .map(|attachment| attachment.name.clone())
-        .unwrap_or_default();
+    let name = if app.ctx().privacy.covers(crate::privacy::Detail::Messages) {
+        "Video".to_owned()
+    } else {
+        app.client
+            .state()
+            .message(&video.item)
+            .and_then(|message| message.attachments.get(video.index))
+            .map(|attachment| attachment.name.clone())
+            .unwrap_or_default()
+    };
     let mut buttons: Vec<Element<'_, Message>> = Vec::new();
     if !app.client.state().preview {
         buttons.push(
@@ -431,7 +472,8 @@ pub fn clip_viewer(app: &App) -> Option<Element<'_, Message>> {
     Some(
         Viewer::new(
             crate::viewer::GROUND,
-            screen,
+            app.ctx()
+                .private_shape(crate::privacy::Detail::Messages, screen, 0.0),
             Size::new(size.width, size.height),
             Message::Clip(crate::playback::Clip::Full(false)),
         )

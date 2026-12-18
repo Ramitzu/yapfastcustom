@@ -1,6 +1,6 @@
 # Yapfast native Windows build fix
 
-This is tract-linalg 0.23.10 from crates.io under its original MIT or
+This is tract-linalg 0.23.11 from crates.io under its original MIT or
 Apache-2.0 license (LICENSE-MIT, LICENSE-APACHE).
 
 Built on a Windows host for MSVC, tract assembles its kernels with MASM

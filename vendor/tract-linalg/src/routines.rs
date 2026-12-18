@@ -61,7 +61,7 @@ pub enum Func {
 
 impl Func {
     /// Every binary operation, in both layouts: what [`Self::ALL`] ends with.
-    const BIN: [Func; 12] = {
+    const BIN: [Func; 16] = {
         use crate::BinOp::*;
         [
             Func::BinByScalar(Min),
@@ -70,16 +70,20 @@ impl Func {
             Func::BinByScalar(Mul),
             Func::BinByScalar(Sub),
             Func::BinByScalar(SubF),
+            Func::BinByScalar(Div),
+            Func::BinByScalar(DivF),
             Func::BinUnicast(Min),
             Func::BinUnicast(Max),
             Func::BinUnicast(Add),
             Func::BinUnicast(Mul),
             Func::BinUnicast(Sub),
             Func::BinUnicast(SubF),
+            Func::BinUnicast(Div),
+            Func::BinUnicast(DivF),
         ]
     };
 
-    pub const ALL: [Func; 32] = [
+    pub const ALL: [Func; 36] = [
         Func::Sigmoid,
         Func::Tanh,
         Func::Silu,
@@ -108,6 +112,10 @@ impl Func {
         Func::BIN[9],
         Func::BIN[10],
         Func::BIN[11],
+        Func::BIN[12],
+        Func::BIN[13],
+        Func::BIN[14],
+        Func::BIN[15],
         Func::DepthwiseW,
         Func::DepthwiseC,
         Func::ConvW4,
@@ -134,11 +142,11 @@ impl Func {
             Func::LeakyRelu => 14,
             Func::MulByScalar => 15,
             Func::BinByScalar(op) => 16 + op as usize,
-            Func::BinUnicast(op) => 22 + op as usize,
-            Func::DepthwiseW => 28,
-            Func::DepthwiseC => 29,
-            Func::ConvW4 => 30,
-            Func::SoftmaxRows => 31,
+            Func::BinUnicast(op) => 24 + op as usize,
+            Func::DepthwiseW => 32,
+            Func::DepthwiseC => 33,
+            Func::ConvW4 => 34,
+            Func::SoftmaxRows => 35,
         }
     }
 
@@ -168,6 +176,8 @@ impl Func {
                 crate::BinOp::Mul => "by_scalar_mul",
                 crate::BinOp::Sub => "by_scalar_sub",
                 crate::BinOp::SubF => "by_scalar_subf",
+                crate::BinOp::Div => "by_scalar_div",
+                crate::BinOp::DivF => "by_scalar_divf",
             },
             Func::BinUnicast(op) => match op {
                 crate::BinOp::Min => "unicast_min",
@@ -176,6 +186,8 @@ impl Func {
                 crate::BinOp::Mul => "unicast_mul",
                 crate::BinOp::Sub => "unicast_sub",
                 crate::BinOp::SubF => "unicast_subf",
+                crate::BinOp::Div => "unicast_div",
+                crate::BinOp::DivF => "unicast_divf",
             },
             Func::DepthwiseW => "depthwise_w",
             Func::DepthwiseC => "depthwise_c",
@@ -300,6 +312,30 @@ pub type DepthwiseCF32 = unsafe fn(
     isize,
 );
 
+/// [`DepthwiseWF32`] on f16 data, accumulating in f16.
+///
+/// # Safety
+/// As [`DepthwiseWF32`].
+pub type DepthwiseWF16 = unsafe fn(*const f16, *mut f16, &[f16], &[isize], f16, usize, isize);
+
+/// [`DepthwiseCF32`] on f16 data, accumulating in f16.
+///
+/// # Safety
+/// As [`DepthwiseCF32`].
+pub type DepthwiseCF16 = unsafe fn(
+    *const f16,
+    *mut f16,
+    *const f16,
+    &[usize],
+    &[isize],
+    *const f16,
+    usize,
+    usize,
+    usize,
+    isize,
+    isize,
+);
+
 /// Softmax in place over each `row_len` row of a row-major buffer, `row_len` a non-zero
 /// multiple of 4: per row, the row max, `exp(x - max)` summed, then a multiply by `1 / sum`,
 /// with the same arithmetic and summation order as the per-row [`Func::ReduceMax`],
@@ -365,6 +401,14 @@ pub enum RoutineFactory {
         run: DepthwiseCF32,
     },
     /// A four-channel convolution inner-loop kernel, a plain function like the depthwise one.
+    DepthwiseWF16 {
+        name: &'static str,
+        run: DepthwiseWF16,
+    },
+    DepthwiseCF16 {
+        name: &'static str,
+        run: DepthwiseCF16,
+    },
     ConvW4F32 {
         name: &'static str,
         run: ConvW4F32,
@@ -410,9 +454,11 @@ impl Routine {
             | RoutineFactory::DepthwiseCF32 { .. }
             | RoutineFactory::ConvW4F32 { .. }
             | RoutineFactory::SoftmaxRowsF32 { .. } => DatumType::F32,
-            RoutineFactory::F16(_) | RoutineFactory::F16Param(_) | RoutineFactory::F16Reduce(_) => {
-                DatumType::F16
-            }
+            RoutineFactory::F16(_)
+            | RoutineFactory::F16Param(_)
+            | RoutineFactory::F16Reduce(_)
+            | RoutineFactory::DepthwiseWF16 { .. }
+            | RoutineFactory::DepthwiseCF16 { .. } => DatumType::F16,
             RoutineFactory::LutU8 { .. } => DatumType::U8,
             RoutineFactory::BinF32 { .. } => DatumType::F32,
             RoutineFactory::BinF16 { .. } => DatumType::F16,
@@ -434,6 +480,8 @@ impl Routine {
             RoutineFactory::RmsNormF32 { name, .. } => name,
             RoutineFactory::DepthwiseWF32 { name, .. } => name,
             RoutineFactory::DepthwiseCF32 { name, .. } => name,
+            RoutineFactory::DepthwiseWF16 { name, .. } => name,
+            RoutineFactory::DepthwiseCF16 { name, .. } => name,
             RoutineFactory::ConvW4F32 { name, .. } => name,
             RoutineFactory::SoftmaxRowsF32 { name, .. } => name,
             RoutineFactory::LutU8 { name, .. } => name(),
@@ -619,6 +667,72 @@ pub fn depthwise_c_f32() -> Option<DepthwiseCF32> {
     }
 }
 
+/// The f16 [`depthwise_w_f32`], `None` where none is written.
+pub fn depthwise_w_f16() -> Option<DepthwiseWF16> {
+    match native_best(Func::DepthwiseW, DatumType::F16)?.factory {
+        RoutineFactory::DepthwiseWF16 { run, .. } => Some(run),
+        _ => None,
+    }
+}
+
+/// The f16 [`depthwise_c_f32`], `None` where none is written.
+pub fn depthwise_c_f16() -> Option<DepthwiseCF16> {
+    match native_best(Func::DepthwiseC, DatumType::F16)?.factory {
+        RoutineFactory::DepthwiseCF16 { run, .. } => Some(run),
+        _ => None,
+    }
+}
+
+/// [`DepthwiseWF32`] over any element type: the depthwise kernel for `T`, `None` where none is
+/// written for it.
+pub type DepthwiseW<T> = unsafe fn(*const T, *mut T, &[T], &[isize], T, usize, isize);
+
+/// [`DepthwiseCF32`] over any element type.
+pub type DepthwiseC<T> = unsafe fn(
+    *const T,
+    *mut T,
+    *const T,
+    &[usize],
+    &[isize],
+    *const T,
+    usize,
+    usize,
+    usize,
+    isize,
+    isize,
+);
+
+/// The width-inner depthwise kernel this host runs for `T`, `None` where none is written.
+pub fn depthwise_w<T: Datum>() -> Option<DepthwiseW<T>> {
+    let dt = T::datum_type();
+    // SAFETY: the kernel for `dt` has the signature of `DepthwiseW<T>` with `T` its own element
+    // type, so the cast only renames a type the pointer already has.
+    unsafe {
+        if dt == DatumType::F32 {
+            depthwise_w_f32().map(|k| std::mem::transmute::<DepthwiseWF32, DepthwiseW<T>>(k))
+        } else if dt == DatumType::F16 {
+            depthwise_w_f16().map(|k| std::mem::transmute::<DepthwiseWF16, DepthwiseW<T>>(k))
+        } else {
+            None
+        }
+    }
+}
+
+/// The channel-inner depthwise kernel this host runs for `T`, `None` where none is written.
+pub fn depthwise_c<T: Datum>() -> Option<DepthwiseC<T>> {
+    let dt = T::datum_type();
+    // SAFETY: as in `depthwise_w`.
+    unsafe {
+        if dt == DatumType::F32 {
+            depthwise_c_f32().map(|k| std::mem::transmute::<DepthwiseCF32, DepthwiseC<T>>(k))
+        } else if dt == DatumType::F16 {
+            depthwise_c_f16().map(|k| std::mem::transmute::<DepthwiseCF16, DepthwiseC<T>>(k))
+        } else {
+            None
+        }
+    }
+}
+
 /// The four-channel convolution kernel this host runs, `None` where none is written. Optional
 /// like [`depthwise_w_f32`]: a machine without one lowers the convolution another way.
 pub fn conv_w4_f32() -> Option<ConvW4F32> {
@@ -680,6 +794,18 @@ macro_rules! submit_routine {
      $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
         submit_routine!(@@ $arch, $func,
             $crate::routines::RoutineFactory::DepthwiseCF32 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; DepthwiseWF16, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::DepthwiseWF16 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; DepthwiseCF16, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::DepthwiseCF16 { name: $name, run: $run }
             $(, isa($($isa),+))? $(, boost($boost))?);
     };
     (@ $arch:expr; ConvW4F32, $func:ident, $name:literal, $run:path
@@ -937,6 +1063,8 @@ mod tests {
                     RoutineFactory::RmsNormF32 { name, .. }
                     | RoutineFactory::DepthwiseWF32 { name, .. }
                     | RoutineFactory::DepthwiseCF32 { name, .. }
+                    | RoutineFactory::DepthwiseWF16 { name, .. }
+                    | RoutineFactory::DepthwiseCF16 { name, .. }
                     | RoutineFactory::ConvW4F32 { name, .. }
                     | RoutineFactory::SoftmaxRowsF32 { name, .. } => Ok(name),
                     RoutineFactory::LutU8 { name, .. } => lut_u8(&[0u8; 256]).map(|_| name()),
