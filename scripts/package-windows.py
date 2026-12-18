@@ -258,7 +258,10 @@ def main():
         )
     check_windows_executable(executable, arch)
     with executable.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as contents:
-        if names_home(contents):
+        # Fork: a --local build stays on this PC. Without YAPFAST_RELEASE (kept
+        # off so the in-app updater can't replace the fork) build_info.rs's
+        # cargo-run helper keeps the checkout's and Cargo's paths.
+        if names_home(contents) and not args.local:
             raise SystemExit(
                 f"{executable} names {Path.home()}; build it with scripts/build-windows"
             )
