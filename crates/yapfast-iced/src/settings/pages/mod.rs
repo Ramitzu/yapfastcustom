@@ -183,6 +183,8 @@ pub enum AccountEvent {
     Unlink,
     Unblock(String),
     MoreBlocked,
+    /// Fork: show or hide the Discord page's blocked accounts.
+    ToggleBlocked,
     Unignore(String),
     MoreIgnored,
     Open(&'static str),

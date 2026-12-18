@@ -102,6 +102,11 @@ impl Settings {
                 self.blocked_shown += BLOCKED_STEP;
                 return;
             }
+            AccountEvent::ToggleBlocked => {
+                self.blocked_open = !self.blocked_open;
+                self.blocked_shown = BLOCKED_STEP;
+                return;
+            }
             AccountEvent::Unignore(user) => Action::ChangeRelationship {
                 user,
                 change: RelationshipChange::Unignore,

@@ -389,6 +389,9 @@ pub struct Settings {
     /// How many blocked or ignored accounts the Discord page lists.
     pub blocked_shown: usize,
     pub ignored_shown: usize,
+    /// Fork: whether the Discord page shows its blocked accounts, hidden
+    /// until its button is pressed (Rami).
+    pub blocked_open: bool,
     /// The "Change your username" dialog over My account, while open.
     pub username_draft: Option<pages::UsernameDraft>,
     /// What the desktop says of starting at sign-in and Discord's links,
@@ -524,6 +527,11 @@ impl Settings {
         self.query.clear();
         self.found = None;
         self.record = None;
+        // Fork: leaving the Discord page hides its blocked accounts again.
+        if section != Section::Discord {
+            self.blocked_open = false;
+            self.blocked_shown = pages::BLOCKED_STEP;
+        }
         self.logs = (section == Section::Advanced).then(|| read_logs(cx.client.root()));
         if let Some(before) = before.filter(|before| *before != section) {
             leave_new(cx, before);

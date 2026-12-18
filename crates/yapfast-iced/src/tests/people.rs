@@ -391,6 +391,70 @@ fn settings_discord_lists_ignored_accounts_and_stops_ignoring() {
     )));
 }
 
+/// Fork: Settings > Discord hides the blocked accounts behind a button,
+/// and hides them again on leaving the page or reopening Settings.
+#[test]
+fn settings_discord_hides_blocked_accounts_until_shown() {
+    use yapfast_core::chat::{Blocked, Command, DiscordCommand, RelationshipChange};
+
+    let (mut app, _folder) = preview();
+    change(&mut app, |state| {
+        state.preview = false;
+        state.account = Some("1".into());
+        state.discord_linked = true;
+        state.discord_user = Some("1".into());
+        state.discord_blocked = (1..=7)
+            .map(|i| Blocked {
+                id: i.to_string(),
+                name: format!("Blocked {i:02}"),
+                username: Some(format!("blk_{i}")),
+                avatar: None,
+            })
+            .collect();
+    });
+    app.shell.frame.height = 2400.0;
+    crate::window_bar::fit_window(&mut app);
+    let open = |app: &mut App, section| {
+        let _ = app.update(crate::app::settings(crate::settings::Event::Open(section)));
+    };
+    open(&mut app, crate::settings::Section::Discord);
+    assert!(shows(&app, "Blocked accounts") && shows(&app, "7 accounts"));
+    assert!(shows(&app, "Show blocked users"));
+    assert!(!shows(&app, "Blocked 01") && !shows(&app, "See 2 more"));
+
+    interact(&mut app, |ui| {
+        ui.click("Show blocked users").expect("the show button");
+    });
+    assert!(shows(&app, "Blocked 01") && shows(&app, "Blocked 05"));
+    assert!(!shows(&app, "Blocked 06") && shows(&app, "See 2 more"));
+    app.client.sent.clear();
+    interact(&mut app, |ui| {
+        ui.click("Unblock").expect("Unblock");
+    });
+    assert!(app.client.sent.iter().any(|command| matches!(
+        command,
+        Command::Discord(DiscordCommand::Relationship {
+            user,
+            change: RelationshipChange::Unblock,
+            ..
+        }) if user == "1"
+    )));
+
+    interact(&mut app, |ui| {
+        ui.click("Hide").expect("the hide button");
+    });
+    assert!(!shows(&app, "Blocked 01") && shows(&app, "Show blocked users"));
+
+    // Shown, then another page and back: hidden again.
+    interact(&mut app, |ui| {
+        ui.click("Show blocked users").expect("the show button");
+    });
+    assert!(shows(&app, "Blocked 01"));
+    open(&mut app, crate::settings::Section::Advanced);
+    open(&mut app, crate::settings::Section::Discord);
+    assert!(!shows(&app, "Blocked 01") && shows(&app, "Show blocked users"));
+}
+
 #[test]
 fn requests_list_someone_once_with_their_message() {
     let (mut app, _folder) = preview();

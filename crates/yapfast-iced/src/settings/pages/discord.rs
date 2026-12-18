@@ -83,6 +83,7 @@ impl<'a> Page<'a> {
                 "Unblock",
                 AccountEvent::Unblock,
                 AccountEvent::MoreBlocked,
+                Some((settings.blocked_open, AccountEvent::ToggleBlocked)),
             ));
         }
         if !state.discord_ignored_list.is_empty() {
@@ -94,6 +95,7 @@ impl<'a> Page<'a> {
                 "Unignore",
                 AccountEvent::Unignore,
                 AccountEvent::MoreIgnored,
+                None,
             ));
         }
         form::sections(parts)
@@ -112,39 +114,50 @@ impl<'a> Page<'a> {
         button_label: &'static str,
         on_action: fn(String) -> AccountEvent,
         on_more: AccountEvent,
+        reveal: Option<(bool, AccountEvent)>,
     ) -> Element<'a, Message> {
         let theme = self.cx.look.theme;
         let raised = theme.raised;
         let count = people_list.len();
-        let mut list = column![
-            row![
-                self.cx
-                    .look
-                    .glyph(icon, 20, theme.secondary)
-                    .boxed(40)
-                    .style(move |_| crate::style::rounded(raised, 20)),
-                column![
-                    text(title)
-                        .size(16)
-                        .font(crate::fonts::SEMIBOLD)
-                        .color(theme.text),
-                    text(format!(
-                        "{count} {}",
-                        if count == 1 { "account" } else { "accounts" }
-                    ))
-                    .size(14)
-                    .color(theme.secondary)
-                ]
-                .spacing(2)
+        let hidden = matches!(reveal, Some((false, _)));
+        let mut header = row![
+            self.cx
+                .look
+                .glyph(icon, 20, theme.secondary)
+                .boxed(40)
+                .style(move |_| crate::style::rounded(raised, 20)),
+            column![
+                text(title)
+                    .size(16)
+                    .font(crate::fonts::SEMIBOLD)
+                    .color(theme.text),
+                text(format!(
+                    "{count} {}",
+                    if count == 1 { "account" } else { "accounts" }
+                ))
+                .size(14)
+                .color(theme.secondary)
             ]
-            .spacing(12)
-            .padding(iced::Padding {
-                top: 8.0,
-                ..iced::Padding::ZERO
-            })
-            .align_y(Alignment::Center)
+            .spacing(2)
+            .width(Length::Fill)
         ]
-        .spacing(8);
+        .spacing(12)
+        .padding(iced::Padding {
+            top: 8.0,
+            ..iced::Padding::ZERO
+        })
+        .align_y(Alignment::Center);
+        // Fork: the blocked accounts stay hidden behind this button until
+        // asked for (Rami).
+        if let Some((open, toggle)) = reveal {
+            let label = if open { "Hide" } else { "Show blocked users" };
+            header = header
+                .push(action(theme, label, Kind::Plain, Some(account_message(toggle))).small());
+        }
+        let mut list = column![header].spacing(8);
+        if hidden {
+            return list.into();
+        }
         let mut people = column![];
         for person in people_list.iter().take(shown) {
             let mut names = column![
