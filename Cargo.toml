@@ -1,7 +1,7 @@
 [package]
 name = "yapfast"
 default-run = "yapfast"
-version = "0.5.1-main.20261217.local.15"
+version = "0.5.1-main.20261219.local.16"
 edition = "2024"
 rust-version = "1.100"
 publish = false
