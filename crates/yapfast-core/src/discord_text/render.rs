@@ -491,7 +491,8 @@ pub(super) fn mentioned(discord: &Discord, messages: &[Message]) -> Vec<(String,
             let server = marked.map(|marked| &*marked.server);
             let mut shown = found(discord, server, message);
             let marks = marked.map(|marked| &*marked.marks);
-            shown.mentions_me = message.names_me(me, marks);
+            shown.mention_kind = message.ping_kind(me, marks).map(Into::into);
+            shown.mentions_me = shown.mention_kind.is_some();
             shown.replies_to_me = message.replies_to(me);
             (discord::room_id(guild, &message.channel_id), shown)
         })
@@ -530,15 +531,25 @@ pub(super) fn hits_in(
         .collect()
 }
 
-/// The custom emoji in a message's text and reactions.
+/// The custom emoji in a message's text, embeds, components and reactions.
 pub(super) fn custom_emoji(message: &Message) -> Vec<CustomEmoji> {
     let mut found = emoji_in(&message.content);
-    for card in &message.components {
-        for text in card.texts().chain(card.rows.iter().flat_map(button_emoji)) {
-            for emoji in emoji_in(text) {
-                if !found.iter().any(|known| known.id == emoji.id) {
-                    found.push(emoji);
-                }
+    let texts = message
+        .components
+        .iter()
+        .flat_map(|card| card.texts().chain(card.rows.iter().flat_map(button_emoji)));
+    let embeds = message.embeds.iter().flat_map(|embed| {
+        embed.description.iter().map(String::as_str).chain(
+            embed
+                .fields
+                .iter()
+                .flat_map(|field| [field.name.as_str(), field.value.as_str()]),
+        )
+    });
+    for text in texts.chain(embeds) {
+        for emoji in emoji_in(text) {
+            if !found.iter().any(|known| known.id == emoji.id) {
+                found.push(emoji);
             }
         }
     }
@@ -691,7 +702,15 @@ pub(super) fn rendered(
         .as_ref()
         .map_or(&[][..], |snapshot| snapshot.servers.as_slice());
     let (body, mentions) = discord.render_mentions_among(server, servers, content);
-    let mentions = mentions
+    (body, kept_mentions(server, mentions))
+}
+
+/// Who and what a rendered text mentions, as Yapfast links them.
+fn kept_mentions(
+    server: Option<&yapfast_discord::ready::Server>,
+    mentions: Vec<yapfast_discord::message::Mention>,
+) -> Vec<Mentioned> {
+    mentions
         .into_iter()
         .map(|mention| {
             // Only a role's mention has a colour of its own, as in Discord's
@@ -722,8 +741,7 @@ pub(super) fn rendered(
                 at: mention.at,
             }
         })
-        .collect();
-    (body, mentions)
+        .collect()
 }
 
 /// The roles a message in a server channel may mention, after @everyone and @here
@@ -1050,16 +1068,17 @@ pub(super) fn chat_card(
 /// An embed as Yapfast shows it, its mentions written as names and kept,
 /// as a message's are, so they open what they mention.
 pub(super) fn chat_embed(
-    discord: &Discord,
+    names: &yapfast_discord::message::Names,
+    servers: &[yapfast_discord::marked::MarkedServer],
     server: Option<&yapfast_discord::ready::Server>,
     embed: &yapfast_discord::embed::Embed,
 ) -> Embed {
     let text = |text: &Option<String>| text.clone().unwrap_or_default();
-    let (description, mentions) = embed
-        .description
-        .as_deref()
-        .map(|description| rendered(discord, server, description))
-        .unwrap_or_default();
+    let linked = |text: &str| {
+        let (text, mentions) = names.render_mentions_among(server, servers, text);
+        (text, kept_mentions(server, mentions))
+    };
+    let (description, mentions) = embed.description.as_deref().map(linked).unwrap_or_default();
     Embed {
         color: embed.color,
         provider: text(&embed.provider),
@@ -1072,9 +1091,9 @@ pub(super) fn chat_embed(
             .fields
             .iter()
             .map(|field| {
-                let (value, mentions) = rendered(discord, server, &field.value);
+                let (value, mentions) = linked(&field.value);
                 EmbedField {
-                    name: field.name.clone(),
+                    name: names.render(server, &field.name),
                     value,
                     mentions,
                     inline: field.inline,
@@ -1156,6 +1175,42 @@ mod tests {
             still[0].picture.contains("/emojis/8.png"),
             "{}",
             still[0].picture
+        );
+    }
+
+    #[test]
+    fn embeds_custom_emoji_are_collected_for_their_text() {
+        use yapfast_discord::embed::{Embed, Field};
+        let message = Message {
+            content: "hi <:talk:8>".into(),
+            embeds: vec![Embed {
+                description: Some("98 <:kakera:42>".into()),
+                fields: vec![Field {
+                    name: "<a:coin:43>".into(),
+                    value: "<:gem:44> and <:kakera:42>".into(),
+                    inline: true,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let embed = chat_embed(&Default::default(), &[], None, &message.embeds[0]);
+        assert_eq!(embed.description, "98 :kakera:");
+        assert_eq!(embed.fields[0].name, ":coin:");
+        assert_eq!(embed.fields[0].value, ":gem: and :kakera:");
+        let emoji = custom_emoji(&message);
+        let ids: Vec<&str> = emoji.iter().map(|emoji| emoji.id.as_str()).collect();
+        assert_eq!(ids, ["8", "42", "43", "44"]);
+        assert!(
+            emoji[1].picture.contains("/emojis/42.png"),
+            "{}",
+            emoji[1].picture
+        );
+        assert!(emoji[2].animated);
+        assert!(
+            emoji[2].picture.contains("/emojis/43.gif"),
+            "{}",
+            emoji[2].picture
         );
     }
 

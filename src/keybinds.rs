@@ -1387,11 +1387,16 @@ mod windows {
                 let thread = GetWindowThreadProcessId(GetForegroundWindow(), ptr::null_mut());
                 MapVirtualKeyExW(key.vkCode, MAPVK_VK_TO_VSC_EX, GetKeyboardLayout(thread))
             }
-        // Windows marks Right Shift extended; winit and settings name it 0x36.
-        } else if key.flags & LLKHF_EXTENDED != 0 && key.vkCode != u32::from(VK_RSHIFT) {
+        } else if key.flags & LLKHF_EXTENDED != 0 {
             key.scanCode | 0xE000
         } else {
             key.scanCode
+        };
+        // Some input sources mark Right Shift as extended. The window
+        // records it as 0x36 either way, unlike Right Ctrl and Right Alt.
+        let scancode = match scancode {
+            0xE036 => 0x36,
+            other => other,
         };
         (scancode != 0).then(|| {
             PhysicalKey::from_scancode(scancode)
@@ -1404,6 +1409,8 @@ mod windows {
     /// down with; true for a key that never did, which can't be told.
     fn key_down(seen: &[(u32, u32)], code: u32) -> bool {
         let virtual_key = match code {
+            // Poll the same physical side even if a hook event used VK_SHIFT.
+            0x36 => u32::from(VK_RSHIFT),
             MOUSE_4 => u32::from(VK_XBUTTON1),
             MOUSE_5 => u32::from(VK_XBUTTON2),
             _ => match seen.iter().find(|&&(seen, _)| seen == code) {
@@ -1731,21 +1738,17 @@ mod windows {
         }
 
         #[test]
-        fn right_shift_is_the_key_settings_recorded() {
-            let _talk = TALK_STATE
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // The window records Right Shift as 0x36; the hook has it with
-            // LLKHF_EXTENDED, which would make it 0xE036.
-            hooked_here(
-                Matcher::new(&[watched(Action::PushToTalk, &[0x36])]),
-                sink().0,
-            );
-            yapfast_core::push_to_talk::hold(false);
-            key(WM_KEYDOWN, 0x36, u32::from(VK_RSHIFT), LLKHF_EXTENDED);
-            assert!(yapfast_core::push_to_talk::held());
-            key(WM_KEYUP, 0x36, u32::from(VK_RSHIFT), LLKHF_EXTENDED);
-            assert!(!yapfast_core::push_to_talk::held());
+        fn right_shift_matches_the_recorded_key_with_or_without_the_extended_flag() {
+            let (sink, toggles) = sink();
+            hooked_here(Matcher::new(&[watched(Action::ToggleMute, &[0x36])]), sink);
+            key(WM_KEYDOWN, 0x2A, 0xA0, 0); // Left Shift
+            key(WM_KEYUP, 0x2A, 0xA0, 0);
+            assert!(toggles.lock().unwrap().is_empty());
+            for flags in [0, LLKHF_EXTENDED] {
+                key(WM_KEYDOWN, 0x36, u32::from(VK_RSHIFT), flags);
+                key(WM_KEYUP, 0x36, u32::from(VK_RSHIFT), flags);
+            }
+            assert_eq!(*toggles.lock().unwrap(), [Action::ToggleMute; 2]);
             HOOKED.take();
         }
 
