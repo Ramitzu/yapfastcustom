@@ -1500,3 +1500,16 @@ pub(crate) mod tests {
         held
     }
 }
+
+/// Fork: settings saved by the version before still read whole, from the file
+/// `YAPFAST_SAVED_LAYOUT` names. One field that doesn't would reset them all.
+#[cfg(test)]
+#[test]
+fn the_saved_settings_still_read_whole() {
+    let Ok(path) = std::env::var("YAPFAST_SAVED_LAYOUT") else {
+        return;
+    };
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).expect("the file")).expect("JSON");
+    Layout::deserialize(&saved).expect("every saved setting reads");
+}
